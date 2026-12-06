@@ -42,8 +42,13 @@ The project follows Semantic Versioning.
 - Bind downloaded installers to the original release and verify SHA-256 again
   before launch.
 
+- Validate backup archives before modifying existing configuration, enforce
+  expanded size and member limits, and attempt rollback on write failures.
+- Trigger installer CI for all application source changes.
+
 ### Tests
 
+- Add eight backup validation/rollback cases and four Qt runtime integration tests.
 - Add eight update orchestration, candidate validation, rollback, and tamper tests.
 - Add six profile controller tests for serialization, partial failure,
   redaction, and resource lifecycle.

@@ -8,7 +8,7 @@ on:
       - "develop/**"
     paths:
       - "pyproject.toml"
-      - "src/iterduca/ui/**"
+      - "src/iterduca/**"
       - "scripts/installer.iss"
       - "scripts/write_version_info.py"
       - ".github/workflows/release.yml"
@@ -17,7 +17,7 @@ on:
     branches: [main]
     paths:
       - "pyproject.toml"
-      - "src/iterduca/ui/**"
+      - "src/iterduca/**"
       - "scripts/installer.iss"
       - "scripts/write_version_info.py"
       - ".github/workflows/release.yml"

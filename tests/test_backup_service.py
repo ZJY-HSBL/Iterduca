@@ -63,3 +63,77 @@ def test_backup_restore_rejects_unexpected_members(tmp_path: Path) -> None:
         BackupService(paths).restore(archive)
 
     assert not (tmp_path / "outside.txt").exists()
+
+
+@pytest.mark.parametrize("member,content", [
+    ("profiles/new.yaml", b"- invalid"),
+    ("settings.json", b'{"mixed_port": "bad"}'),
+    ("subscriptions.json", b"[]"),
+    ("profiles/CON.yaml", b"proxies: []"),
+    ("profiles/a:stream.yaml", b"proxies: []"),
+])
+def test_invalid_backup_does_not_touch_live_data(tmp_path, member, content):
+    paths = make_paths(tmp_path / "app")
+    paths.ensure()
+    current = paths.profiles / "current.yaml"
+    current.write_bytes(b"proxies: []")
+    paths.settings_file.write_bytes(b'{"mixed_port": 7890}')
+    source = tmp_path / "bad.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("manifest.json", '{"format": 1}')
+        archive.writestr(member, content)
+    with pytest.raises(ValueError):
+        BackupService(paths).restore(source)
+    assert current.read_bytes() == b"proxies: []"
+    assert paths.settings_file.read_bytes() == b'{"mixed_port": 7890}'
+
+
+def test_duplicate_case_insensitive_members_rejected(tmp_path):
+    paths = make_paths(tmp_path / "app")
+    paths.ensure()
+    source = tmp_path / "duplicate.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("manifest.json", '{"format": 1}')
+        archive.writestr("profiles/a.yaml", "proxies: []")
+        archive.writestr("profiles/A.yaml", "proxies: []")
+    with pytest.raises(ValueError, match="duplicate"):
+        BackupService(paths).restore(source)
+
+
+def test_restore_size_limit(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path / "app")
+    paths.ensure()
+    source = tmp_path / "large.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("manifest.json", '{"format": 1}')
+        archive.writestr("profiles/a.yaml", "x" * 100)
+    monkeypatch.setattr(BackupService, "MAX_MEMBER_BYTES", 50)
+    with pytest.raises(ValueError, match="size limit"):
+        BackupService(paths).restore(source)
+
+
+def test_write_failure_rolls_back_changed_files(tmp_path, monkeypatch):
+    paths = make_paths(tmp_path / "app")
+    paths.ensure()
+    paths.settings_file.write_bytes(b'{"mixed_port": 7890}')
+    original = paths.profiles / "old.yaml"
+    original.write_bytes(b"proxies: []")
+    source = tmp_path / "new.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("manifest.json", '{"format": 1}')
+        archive.writestr("settings.json", '{"mixed_port": 9000}')
+        archive.writestr("profiles/new.yaml", "rules: []")
+    service = BackupService(paths)
+    real_write = service._atomic_write
+
+    def fail(target, content):
+        if target.name == "new.yaml":
+            raise OSError("simulated disk failure")
+        real_write(target, content)
+
+    monkeypatch.setattr(service, "_atomic_write", fail)
+    with pytest.raises(OSError, match="disk failure"):
+        service.restore(source)
+    assert paths.settings_file.read_bytes() == b'{"mixed_port": 7890}'
+    assert original.read_bytes() == b"proxies: []"
+    assert not (paths.profiles / "new.yaml").exists()

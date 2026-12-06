@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import zipfile
 from pathlib import Path
 
 import httpx
@@ -568,7 +569,7 @@ class MainWindow(QMainWindow):
                 "Restore backup",
                 "Backup restored successfully.",
             )
-        except (OSError, ValueError, RuntimeError) as exc:
+        except (OSError, ValueError, RuntimeError, zipfile.BadZipFile) as exc:
             QMessageBox.warning(self, "Restore backup", str(exc))
 
     def _export_diagnostics(self) -> None:
