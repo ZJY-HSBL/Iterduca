@@ -207,7 +207,7 @@ def run(root: Path, executable: Path | None, report: dict) -> None:
         for count in (1000, 10000):
             payload = connection_payload(count)
             elapsed = timed(lambda: (window.connections.set_connections(payload), app.processEvents()))
-            assert window.connections.table.rowCount() == count
+            assert window.connections.model.rowCount() == count
             filter_ms = timed(lambda: (window.connections.search.setText("host-1.example.invalid"),
                                        app.processEvents()))
             assert len(window.connections._visible_payloads()) == 1

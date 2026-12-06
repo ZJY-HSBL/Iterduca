@@ -51,8 +51,12 @@ The project follows Semantic Versioning.
 - Separate short readiness probes from normal Controller requests and bypass
   environment proxy settings for local Controller traffic.
 
+- Replace per-cell connection widgets with a lazy Qt table model, cached
+  filter/sort keys, and stable selection restoration on refresh.
+
 ### Tests
 
+- Add four connection table model regression tests.
 - Add seven memory stream regression cases.
 - Add a Windows real-Mihomo acceptance workflow and JSON benchmark report.
 - Add eight backup validation/rollback cases and four Qt runtime integration tests.

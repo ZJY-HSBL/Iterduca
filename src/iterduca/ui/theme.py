@@ -134,7 +134,7 @@ QListWidget::item {
 QListWidget::item:hover { background: #171d26; }
 QListWidget::item:selected { background: #263249; }
 
-QTableWidget, QTableView {
+QTableWidget, QTableView, QTableView {
     background: #0f1319;
     alternate-background-color: #11161d;
     border: 1px solid #29313d;
