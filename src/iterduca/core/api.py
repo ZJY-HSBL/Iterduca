@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from urllib.parse import quote
 
@@ -17,7 +18,10 @@ class ProxyGroup:
 class MihomoApi:
     def __init__(self, base_url: str, secret: str = "", timeout: float = 3.0) -> None:
         headers = {"Authorization": f"Bearer {secret}"} if secret else {}
-        self._client = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
+        # Controller is a local authenticated service, not a proxied destination.
+        self._client = httpx.Client(
+            base_url=base_url.rstrip("/"), headers=headers, timeout=timeout, trust_env=False
+        )
 
     def close(self) -> None:
         self._client.close()
@@ -140,8 +144,46 @@ class MihomoApi:
         self._request("PUT", f"/providers/rules/{quote(name, safe='')}")
 
     def memory(self) -> int:
-        payload = self._json("GET", "/memory")
-        return int(payload.get("inuse", 0))
+        """Read a bounded sample from Mihomo's newline-delimited memory stream.
+
+        Mihomo emits an initial zero for chart initialization. Read the next
+        frame when that happens, then close the response without awaiting EOF.
+        A finite JSON response from a compatible core is also supported.
+        """
+        with self._client.stream("GET", "/memory") as response:
+            response.raise_for_status()
+            buffer = bytearray()
+            samples = 0
+
+            def sample(raw: bytes) -> int:
+                payload = json.loads(raw)
+                if not isinstance(payload, dict) or "inuse" not in payload:
+                    raise ValueError("Invalid Controller memory sample")
+                value = int(payload["inuse"])
+                if value < 0:
+                    raise ValueError("Negative Controller memory sample")
+                return value
+
+            received = 0
+            for chunk in response.iter_bytes():
+                received += len(chunk)
+                if received > 64 * 1024:
+                    raise ValueError("Controller memory sample exceeds size limit")
+                buffer.extend(chunk)
+                while b"\n" in buffer:
+                    line, _, remainder = buffer.partition(b"\n")
+                    buffer = bytearray(remainder)
+                    if not line.strip():
+                        continue
+                    value = sample(line)
+                    samples += 1
+                    if value or samples >= 2:
+                        return value
+            if buffer.strip():
+                return sample(bytes(buffer))
+            if samples:
+                return 0
+            raise ValueError("Controller memory stream returned no samples")
 
     def _json(self, method: str, path: str, **kwargs) -> dict:
         response = self._request(method, path, **kwargs)

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from urllib.parse import unquote
 
 import httpx
+import pytest
 
 from iterduca.core.api import MihomoApi
 
@@ -21,6 +23,14 @@ class FakeClient:
                 json={"rules": [{"type": "DOMAIN", "payload": "example.com", "proxy": "Proxy"}]},
             )
         return httpx.Response(204, request=request)
+
+    @contextmanager
+    def stream(self, method: str, path: str, **kwargs):
+        response = self.request(method, path, **kwargs)
+        try:
+            yield response
+        finally:
+            response.close()
 
     def close(self) -> None:
         return None
@@ -153,3 +163,90 @@ def test_rule_toggle_and_dns_query_endpoints() -> None:
     assert rule_call[2]["json"] == {"12": True}
     assert dns_call[2]["params"] == {"name": "example.com", "type": "A"}
     assert result["Answer"][0]["data"] == "1.2.3.4"
+
+
+class MemoryStream(httpx.SyncByteStream):
+    def __init__(self, chunks, *, infinite=False):
+        self.chunks = chunks
+        self.infinite = infinite
+        self.closed = False
+
+    def __iter__(self):
+        yield from self.chunks
+        if self.infinite:
+            raise AssertionError("Memory reader must stop before the stream ends")
+
+    def close(self):
+        self.closed = True
+
+
+def memory_client(stream, status=200):
+    def handle(request):
+        assert request.url.path == "/memory"
+        assert request.headers["Authorization"] == "Bearer token"
+        return httpx.Response(status, stream=stream)
+
+    api = MihomoApi("http://127.0.0.1:9090", "token")
+    api.close()
+    api._client = httpx.Client(
+        base_url="http://127.0.0.1:9090",
+        headers={"Authorization": "Bearer token"},
+        transport=httpx.MockTransport(handle),
+    )
+    return api
+
+
+def test_memory_stream_uses_second_sample_and_closes_without_eof():
+    stream = MemoryStream([b'{"inuse":0}\n{"in', b'use":123456}\n'], infinite=True)
+    api = memory_client(stream)
+    try:
+        assert api.memory() == 123456
+        assert stream.closed
+    finally:
+        api.close()
+
+
+def test_memory_stream_accepts_two_zero_samples():
+    stream = MemoryStream([b'{"inuse":0}\n', b'{"inuse":0}\n'], infinite=True)
+    api = memory_client(stream)
+    try:
+        assert api.memory() == 0
+        assert stream.closed
+    finally:
+        api.close()
+
+
+def test_memory_finite_json_without_newline():
+    stream = MemoryStream([b'{"inuse":987}'])
+    api = memory_client(stream)
+    try:
+        assert api.memory() == 987
+    finally:
+        api.close()
+
+
+@pytest.mark.parametrize("chunks,match", [
+    ([b"x" * 65537], "size limit"),
+    ([b'{"missing":1}\n'], "Invalid Controller"),
+    ([], "no samples"),
+])
+def test_memory_malformed_or_oversized_stream(chunks, match):
+    stream = MemoryStream(chunks)
+    api = memory_client(stream)
+    try:
+        with pytest.raises(ValueError, match=match):
+            api.memory()
+        assert stream.closed
+    finally:
+        api.close()
+
+
+def test_memory_unauthorized_closes_stream():
+    stream = MemoryStream([b"unauthorized"])
+    api = memory_client(stream, 401)
+    try:
+        with pytest.raises(httpx.HTTPStatusError):
+            api.memory()
+        assert stream.closed
+    finally:
+        api.close()

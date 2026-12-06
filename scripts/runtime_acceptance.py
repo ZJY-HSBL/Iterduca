@@ -169,7 +169,10 @@ def run(root: Path, executable: Path | None, report: dict) -> None:
             assert authorized.status_code == 200
         report["checks"]["controller_authentication"] = True
         assert window.api.version()
-        assert isinstance(window.api.memory(), int)
+        memory = window.api.memory()
+        assert isinstance(memory, int) and memory > 0
+        report["metrics"]["core_memory_bytes"] = memory
+        report["checks"]["controller_memory_stream"] = True
         assert isinstance(window.api.connections(), dict)
         groups = window.api.proxy_groups()
         assert any(group.name == "Smoke" for group in groups)

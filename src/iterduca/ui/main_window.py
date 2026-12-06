@@ -927,17 +927,22 @@ class MainWindow(QMainWindow):
 
     def _wait_for_controller(self) -> None:
         base = f"http://127.0.0.1:{self.settings.controller_port}"
-        api = MihomoApi(base, self._controller_secret, timeout=0.5)
+        probe = MihomoApi(base, self._controller_secret, timeout=0.5)
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            try:
-                api.version()
-                self.api = api
+        try:
+            while time.monotonic() < deadline:
+                if not self.core.running:
+                    raise RuntimeError("Mihomo exited during Controller startup")
+                try:
+                    probe.version()
+                except (httpx.HTTPError, OSError):
+                    time.sleep(0.1)
+                    continue
+                self.api = MihomoApi(base, self._controller_secret, timeout=3.0)
                 self._read_session = ControllerReadSession(base, self._controller_secret)
                 return
-            except (httpx.HTTPError, OSError):
-                time.sleep(0.1)
-        api.close()
+        finally:
+            probe.close()
         raise RuntimeError(
             "Mihomo started but its controller did not become ready within 5 seconds."
         )

@@ -46,8 +46,14 @@ The project follows Semantic Versioning.
   expanded size and member limits, and attempt rollback on write failures.
 - Trigger installer CI for all application source changes.
 
+- Fix the Controller memory reader for Mihomo's streaming JSON protocol;
+  skip the initial zero sample and close after a usable sample.
+- Separate short readiness probes from normal Controller requests and bypass
+  environment proxy settings for local Controller traffic.
+
 ### Tests
 
+- Add seven memory stream regression cases.
 - Add a Windows real-Mihomo acceptance workflow and JSON benchmark report.
 - Add eight backup validation/rollback cases and four Qt runtime integration tests.
 - Add eight update orchestration, candidate validation, rollback, and tamper tests.
