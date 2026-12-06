@@ -44,6 +44,7 @@ from iterduca.services.navigation_service import NAVIGATION_SECTIONS, navigation
 from iterduca.services.override_service import OverrideService
 from iterduca.services.profile_service import ProfileService
 from iterduca.services.restart_policy import CoreRestartPolicy
+from iterduca.services.controller_reads import ControllerReadSession, POLL_KEYS
 from iterduca.services.session_tasks import SessionTaskScheduler, TaskResult
 from iterduca.services.settings_service import SettingsService
 from iterduca.services.subscription_service import SubscriptionService
@@ -77,8 +78,6 @@ class UiBridge(QObject):
     rule_provider_error = pyqtSignal(str)
     proxy_provider_updated = pyqtSignal(str)
     proxy_provider_error = pyqtSignal(str)
-    dns_result = pyqtSignal(object)
-    dns_error = pyqtSignal(str)
     update_result = pyqtSignal(object)
     update_error = pyqtSignal(str)
     update_installer_ready = pyqtSignal(str)
@@ -122,7 +121,8 @@ class MainWindow(QMainWindow):
             self.settings.startup_enabled = self.startup_service.is_enabled()
         self.runtime_builder = RuntimeConfigBuilder(paths.runtime)
         self.bridge = UiBridge()
-        self._poll_tasks = SessionTaskScheduler(("memory", "connections"))
+        self._poll_tasks = SessionTaskScheduler(POLL_KEYS)
+        self._read_session: ControllerReadSession | None = None
         QApplication.instance().aboutToQuit.connect(self._poll_tasks.close)
         self.core = CoreManager(self.bridge.log.emit)
         self.system_proxy = SystemProxy(paths.proxy_state_file)
@@ -345,10 +345,6 @@ class MainWindow(QMainWindow):
         self.bridge.rule_provider_error.connect(self._on_rule_provider_error)
         self.bridge.proxy_provider_updated.connect(self._on_proxy_provider_updated)
         self.bridge.proxy_provider_error.connect(self._on_proxy_provider_error)
-        self.bridge.dns_result.connect(self.tools.set_dns_result)
-        self.bridge.dns_error.connect(
-            lambda message: self.tools.set_dns_result(f"DNS query failed: {message}")
-        )
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_error.connect(self._on_update_error)
         self.bridge.update_installer_ready.connect(self._on_update_installer_ready)
@@ -846,6 +842,7 @@ class MainWindow(QMainWindow):
 
     def stop_core(self) -> None:
         self._poll_tasks.invalidate()
+        self._read_session = None
         self._restart_scheduled = False
         if self.traffic_monitor:
             self.traffic_monitor.stop()
@@ -859,6 +856,8 @@ class MainWindow(QMainWindow):
         self.core.stop()
         self.history_service.flush()
         self._latest_traffic = (0, 0)
+        self.proxies.set_groups([])
+        self.tools.set_dns_result("Start the Mihomo core before running DNS Query.")
         self.connections.set_connections({})
         self.proxy_providers.set_providers({})
         self.rules.set_rules([])
@@ -877,6 +876,7 @@ class MainWindow(QMainWindow):
             try:
                 api.version()
                 self.api = api
+                self._read_session = ControllerReadSession(base, self._controller_secret)
                 return
             except (httpx.HTTPError, OSError):
                 time.sleep(0.1)
@@ -912,16 +912,14 @@ class MainWindow(QMainWindow):
         if not self.api:
             self.proxies.set_groups([])
             return
-        try:
-            self.proxies.set_groups(self.api.proxy_groups())
-        except Exception as exc:
-            self._log(f"[api] {exc}")
+        self._submit_controller_read("proxies")
 
     def _select_proxy(self, group: str, proxy: str) -> None:
         if not self.api:
             return
         try:
             self.api.select_proxy(group, proxy)
+            self._poll_tasks.invalidate("proxies")
             self._refresh_proxies()
         except Exception as exc:
             QMessageBox.warning(self, "Proxy switch failed", str(exc))
@@ -994,10 +992,7 @@ class MainWindow(QMainWindow):
         if not self.api:
             self.proxy_providers.set_providers({})
             return
-        try:
-            self.proxy_providers.set_providers(self.api.proxy_providers())
-        except Exception as exc:
-            self._log(f"[proxy-providers] {exc}")
+        self._submit_controller_read("proxy-providers")
 
     def _update_proxy_provider(self, name: str) -> None:
         self._run_proxy_provider_actions([name], "update")
@@ -1042,6 +1037,8 @@ class MainWindow(QMainWindow):
 
     def _on_proxy_provider_updated(self, name: str) -> None:
         self._log(f"[proxy-providers] Updated/checked {name}")
+        self._poll_tasks.invalidate("proxy-providers")
+        self._poll_tasks.invalidate("proxies")
         self._refresh_proxy_providers()
         self._refresh_proxies()
 
@@ -1071,19 +1068,9 @@ class MainWindow(QMainWindow):
             self.tools.set_dns_result("Start the Mihomo core before running DNS Query.")
             return
 
-        base = f"http://127.0.0.1:{self.settings.controller_port}"
-        secret = self._controller_secret
-
-        def worker() -> None:
-            client = MihomoApi(base, secret, timeout=5.0)
-            try:
-                self.bridge.dns_result.emit(client.dns_query(name, record_type))
-            except Exception as exc:
-                self.bridge.dns_error.emit(str(exc))
-            finally:
-                client.close()
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._poll_tasks.invalidate("dns")
+        self.tools.set_dns_result(f"Querying {name} ({record_type})…")
+        self._submit_controller_read("dns", name, record_type)
 
     def _refresh_connections(self) -> None:
         if not self.api:
@@ -1091,21 +1078,13 @@ class MainWindow(QMainWindow):
             return
         self._submit_controller_read("connections")
 
-    def _submit_controller_read(self, key: str) -> None:
-        # Capture the authenticated session, not the mutable UI API client.
-        base = f"http://127.0.0.1:{self.settings.controller_port}"
-        secret = self._controller_secret
-
-        def read() -> object:
-            client = MihomoApi(base, secret, timeout=2.0)
-            try:
-                if key == "connections":
-                    return client.connections()
-                return client.memory()
-            finally:
-                client.close()
-
-        self._poll_tasks.submit(key, read, self.bridge.poll_result.emit)
+    def _submit_controller_read(self, key: str, *args: str) -> None:
+        session = self._read_session
+        if session is None:
+            return
+        self._poll_tasks.submit(
+            key, lambda: session.read(key, *args), self.bridge.poll_result.emit
+        )
 
     def _on_poll_result(self, result: object) -> None:
         if (
@@ -1117,10 +1096,24 @@ class MainWindow(QMainWindow):
             return
         if result.error is not None:
             self._log(f"[{result.key}] {result.error}")
-        elif result.key == "connections" and isinstance(result.value, dict):
-            self.connections.set_connections(result.value)
-        elif result.key == "memory" and isinstance(result.value, int):
-            self.overview.set_memory(result.value)
+            if result.key == "dns":
+                self.tools.set_dns_result(f"DNS query failed: {result.error}")
+            return
+        value = result.value
+        if result.key == "connections" and isinstance(value, dict):
+            self.connections.set_connections(value)
+        elif result.key == "memory" and isinstance(value, int):
+            self.overview.set_memory(value)
+        elif result.key == "proxies" and isinstance(value, list):
+            self.proxies.set_groups(value)
+        elif result.key == "proxy-providers" and isinstance(value, dict):
+            self.proxy_providers.set_providers(value)
+        elif result.key == "rules" and isinstance(value, list):
+            self.rules.set_rules(value)
+        elif result.key == "rule-providers" and isinstance(value, dict):
+            self.rule_providers.set_providers(value)
+        elif result.key == "dns":
+            self.tools.set_dns_result(value)
 
     def _close_connection(self, connection_id: str) -> None:
         if not self.api:
@@ -1161,16 +1154,14 @@ class MainWindow(QMainWindow):
         if not self.api:
             self.rules.set_rules([])
             return
-        try:
-            self.rules.set_rules(self.api.rules())
-        except Exception as exc:
-            self._log(f"[rules] {exc}")
+        self._submit_controller_read("rules")
 
     def _toggle_rule(self, index: int, disabled: bool) -> None:
         if not self.api:
             return
         try:
             self.api.set_rule_disabled(index, disabled)
+            self._poll_tasks.invalidate("rules")
             self._refresh_rules()
             state = "disabled" if disabled else "enabled"
             self._log(f"[rules] Rule {index} {state} for this core session.")
@@ -1181,10 +1172,7 @@ class MainWindow(QMainWindow):
         if not self.api:
             self.rule_providers.set_providers({})
             return
-        try:
-            self.rule_providers.set_providers(self.api.rule_providers())
-        except Exception as exc:
-            self._log(f"[rule-providers] {exc}")
+        self._submit_controller_read("rule-providers")
 
     def _update_rule_provider(self, name: str) -> None:
         self._run_rule_provider_updates([name])
@@ -1223,7 +1211,10 @@ class MainWindow(QMainWindow):
 
     def _on_rule_provider_updated(self, name: str) -> None:
         self._log(f"[rule-providers] Updated {name}")
+        self._poll_tasks.invalidate("rule-providers")
+        self._poll_tasks.invalidate("rules")
         self._refresh_rule_providers()
+        self._refresh_rules()
 
     def _on_rule_provider_error(self, message: str) -> None:
         self._log(f"[rule-providers] {message}")

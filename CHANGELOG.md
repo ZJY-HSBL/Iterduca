@@ -14,8 +14,14 @@ The project follows Semantic Versioning.
 - Invalidate pending connection snapshots after successful connection-close
   operations.
 
+- Move proxy groups, proxy providers, rules, rule providers, and DNS queries
+  onto the session-aware scheduler.
+- Bind Controller reads to the authenticated endpoint captured at startup;
+  reject outdated DNS responses and refresh snapshots after mutations.
+
 ### Tests
 
+- Add Controller read dispatch, authentication, timeout, and cleanup tests.
 - Add deterministic scheduler tests for deduplication, cancellation, session
   invalidation, error handling, and shutdown.
 
