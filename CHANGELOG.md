@@ -25,8 +25,15 @@ The project follows Semantic Versioning.
 - Reject retired traffic monitor events and expose lifecycle state in Overview
   and the system tray.
 
+- Extract a session-scoped network controller with one bounded shared worker
+  pool for latency tests and provider updates/health checks.
+- Deduplicate active operations, reject queue overflow, cancel queued work on
+  stop, and ignore retired session results.
+
 ### Tests
 
+- Add eight network controller test cases for dispatch, cancellation, queue
+  limits, errors, and shutdown.
 - Add eight lifecycle and cleanup regression tests.
 - Add Controller read dispatch, authentication, timeout, and cleanup tests.
 - Add deterministic scheduler tests for deduplication, cancellation, session

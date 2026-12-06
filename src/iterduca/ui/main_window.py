@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import httpx
@@ -39,6 +38,7 @@ from iterduca.services.core_update_service import CoreRelease, CoreUpdateService
 from iterduca.services.diagnostics_service import DiagnosticsService
 from iterduca.services.history_service import HistoryService
 from iterduca.services.log_service import LogService
+from iterduca.services.network_controller import NetworkController, NetworkResult, NetworkSession
 from iterduca.services.network_service import find_port_conflicts
 from iterduca.services.navigation_service import NAVIGATION_SECTIONS, navigation_items
 from iterduca.services.override_service import OverrideService
@@ -71,14 +71,10 @@ from iterduca.ui.widgets.quick_switcher import QuickSwitcher
 class UiBridge(QObject):
     log = pyqtSignal(str)
     traffic = pyqtSignal(object, int, int)
-    latency = pyqtSignal(str, str, int)
+    network_result = pyqtSignal(object)
     subscription_ready = pyqtSignal(str)
     subscription_error = pyqtSignal(str)
     poll_result = pyqtSignal(object)
-    rule_provider_updated = pyqtSignal(str)
-    rule_provider_error = pyqtSignal(str)
-    proxy_provider_updated = pyqtSignal(str)
-    proxy_provider_error = pyqtSignal(str)
     update_result = pyqtSignal(object)
     update_error = pyqtSignal(str)
     update_installer_ready = pyqtSignal(str)
@@ -123,8 +119,10 @@ class MainWindow(QMainWindow):
         self.runtime_builder = RuntimeConfigBuilder(paths.runtime)
         self.bridge = UiBridge()
         self._poll_tasks = SessionTaskScheduler(POLL_KEYS)
+        self._network = NetworkController()
         self._read_session: ControllerReadSession | None = None
         QApplication.instance().aboutToQuit.connect(self._poll_tasks.close)
+        QApplication.instance().aboutToQuit.connect(self._network.close)
         self.core = CoreManager(self.bridge.log.emit)
         self.system_proxy = SystemProxy(paths.proxy_state_file)
         self.api: MihomoApi | None = None
@@ -339,16 +337,14 @@ class MainWindow(QMainWindow):
         self.logs.clear_requested.connect(self._clear_logs)
         self.bridge.log.connect(self._log)
         self.bridge.traffic.connect(self._on_traffic)
-        self.bridge.latency.connect(self._on_latency_result)
+        self.bridge.network_result.connect(
+            self._on_network_result, Qt.ConnectionType.QueuedConnection
+        )
         self.bridge.subscription_ready.connect(self._on_subscription_ready)
         self.bridge.subscription_error.connect(self._on_subscription_error)
         self.bridge.poll_result.connect(
             self._on_poll_result, Qt.ConnectionType.QueuedConnection
         )
-        self.bridge.rule_provider_updated.connect(self._on_rule_provider_updated)
-        self.bridge.rule_provider_error.connect(self._on_rule_provider_error)
-        self.bridge.proxy_provider_updated.connect(self._on_proxy_provider_updated)
-        self.bridge.proxy_provider_error.connect(self._on_proxy_provider_error)
         self.bridge.update_result.connect(self._on_update_result)
         self.bridge.update_error.connect(self._on_update_error)
         self.bridge.update_installer_ready.connect(self._on_update_installer_ready)
@@ -841,6 +837,11 @@ class MainWindow(QMainWindow):
             if not self.core.running:
                 raise RuntimeError("Mihomo exited before startup completed.")
             self._lifecycle.started()
+            self._network.set_session(NetworkSession(
+                self._lifecycle.generation,
+                self._read_session.base_url,
+                self._read_session.secret,
+            ))
             self._refresh_proxies()
             self._refresh_proxy_providers()
             self._refresh_connections()
@@ -873,6 +874,7 @@ class MainWindow(QMainWindow):
         self._lifecycle.begin_stop()
         self._render_core_state("Restoring owned runtime resources…")
         self._poll_tasks.invalidate()
+        self._network.set_session(None)
         self._read_session = None
 
         def stop_traffic() -> None:
@@ -996,52 +998,50 @@ class MainWindow(QMainWindow):
             self.history_service.latency(group, proxy),
         )
 
-    def _test_latency(self, group: str, proxy: str) -> None:
-        if not self.api:
+    def _submit_network(self, kind: str, names: list[str], group: str = "") -> None:
+        if self._lifecycle.state is not CoreState.RUNNING:
             return
+        try:
+            submitted = self._network.submit(
+                kind, names, self.bridge.network_result.emit, group=group
+            )
+            if names and not submitted:
+                self._log(f"[{kind}] Matching tasks are already active or unavailable.")
+        except RuntimeError as exc:
+            self._log(f"[{kind}] {exc}")
 
-        base = f"http://127.0.0.1:{self.settings.controller_port}"
-        secret = self._controller_secret
-
-        def worker() -> None:
-            delay = -1
-            client = MihomoApi(base, secret, timeout=6.0)
-            try:
-                delay = client.delay(proxy)
-            except Exception as exc:
-                self.bridge.log.emit(f"[latency] {proxy}: {exc}")
-            finally:
-                client.close()
-            self.bridge.latency.emit(group, proxy, delay)
-
-        threading.Thread(target=worker, daemon=True).start()
+    def _test_latency(self, group: str, proxy: str) -> None:
+        self._submit_network("latency", [proxy], group)
 
     def _test_latency_group(self, group: str, proxies: object) -> None:
-        if not self.api or not isinstance(proxies, list):
+        if isinstance(proxies, list):
+            self._submit_network("latency", [str(name) for name in proxies], group)
+
+    def _on_network_result(self, result: object) -> None:
+        if (
+            not isinstance(result, NetworkResult)
+            or not self._lifecycle.accepts_runtime_result(result.generation)
+            or not self.core.running
+        ):
             return
-
-        base = f"http://127.0.0.1:{self.settings.controller_port}"
-        secret = self._controller_secret
-        names = [str(name) for name in proxies]
-
-        def measure(proxy: str) -> tuple[str, int]:
-            client = MihomoApi(base, secret, timeout=6.0)
-            try:
-                return proxy, client.delay(proxy)
-            except Exception as exc:
-                self.bridge.log.emit(f"[latency] {proxy}: {exc}")
-                return proxy, -1
-            finally:
-                client.close()
-
-        def worker() -> None:
-            with ThreadPoolExecutor(max_workers=min(6, max(1, len(names)))) as pool:
-                futures = [pool.submit(measure, proxy) for proxy in names]
-                for future in as_completed(futures):
-                    proxy, delay = future.result()
-                    self.bridge.latency.emit(group, proxy, delay)
-
-        threading.Thread(target=worker, daemon=True).start()
+        if result.error:
+            self._log(f"[{result.kind}] {result.name}: {result.error}")
+        if result.kind == "latency":
+            self._on_latency_result(result.group, result.name, result.delay)
+        elif result.kind in ("proxy-update", "proxy-healthcheck"):
+            if not result.error:
+                self._log(f"[proxy-providers] Updated/checked {result.name}")
+            self._poll_tasks.invalidate("proxy-providers")
+            self._poll_tasks.invalidate("proxies")
+            self._refresh_proxy_providers()
+            self._refresh_proxies()
+        elif result.kind == "rule-update":
+            if not result.error:
+                self._log(f"[rule-providers] Updated {result.name}")
+            self._poll_tasks.invalidate("rule-providers")
+            self._poll_tasks.invalidate("rules")
+            self._refresh_rule_providers()
+            self._refresh_rules()
 
     def _refresh_proxy_providers(self) -> None:
         if not self.api:
@@ -1060,45 +1060,8 @@ class MainWindow(QMainWindow):
         self._run_proxy_provider_actions([name], "healthcheck")
 
     def _run_proxy_provider_actions(self, names: list[str], action: str) -> None:
-        if not self.api or not names:
-            return
-        base = f"http://127.0.0.1:{self.settings.controller_port}"
-        secret = self._controller_secret
-
-        def execute(name: str) -> tuple[str, str | None]:
-            client = MihomoApi(base, secret, timeout=20.0)
-            try:
-                if action == "healthcheck":
-                    client.healthcheck_proxy_provider(name)
-                else:
-                    client.update_proxy_provider(name)
-                return name, None
-            except Exception as exc:
-                return name, str(exc)
-            finally:
-                client.close()
-
-        def worker() -> None:
-            with ThreadPoolExecutor(max_workers=min(4, len(names))) as pool:
-                futures = [pool.submit(execute, name) for name in names]
-                for future in as_completed(futures):
-                    name, error = future.result()
-                    if error:
-                        self.bridge.proxy_provider_error.emit(f"{name}: {error}")
-                    else:
-                        self.bridge.proxy_provider_updated.emit(name)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_proxy_provider_updated(self, name: str) -> None:
-        self._log(f"[proxy-providers] Updated/checked {name}")
-        self._poll_tasks.invalidate("proxy-providers")
-        self._poll_tasks.invalidate("proxies")
-        self._refresh_proxy_providers()
-        self._refresh_proxies()
-
-    def _on_proxy_provider_error(self, message: str) -> None:
-        self._log(f"[proxy-providers] {message}")
+        kind = "proxy-healthcheck" if action == "healthcheck" else "proxy-update"
+        self._submit_network(kind, names)
 
     def _flush_dns_cache(self) -> None:
         if not self.api:
@@ -1237,42 +1200,7 @@ class MainWindow(QMainWindow):
             self._run_rule_provider_updates([str(name) for name in names])
 
     def _run_rule_provider_updates(self, names: list[str]) -> None:
-        if not self.api or not names:
-            return
-        base = f"http://127.0.0.1:{self.settings.controller_port}"
-        secret = self._controller_secret
-
-        def update(name: str) -> tuple[str, str | None]:
-            client = MihomoApi(base, secret, timeout=20.0)
-            try:
-                client.update_rule_provider(name)
-                return name, None
-            except Exception as exc:
-                return name, str(exc)
-            finally:
-                client.close()
-
-        def worker() -> None:
-            with ThreadPoolExecutor(max_workers=min(4, len(names))) as pool:
-                futures = [pool.submit(update, name) for name in names]
-                for future in as_completed(futures):
-                    name, error = future.result()
-                    if error:
-                        self.bridge.rule_provider_error.emit(f"{name}: {error}")
-                    else:
-                        self.bridge.rule_provider_updated.emit(name)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_rule_provider_updated(self, name: str) -> None:
-        self._log(f"[rule-providers] Updated {name}")
-        self._poll_tasks.invalidate("rule-providers")
-        self._poll_tasks.invalidate("rules")
-        self._refresh_rule_providers()
-        self._refresh_rules()
-
-    def _on_rule_provider_error(self, message: str) -> None:
-        self._log(f"[rule-providers] {message}")
+        self._submit_network("rule-update", names)
 
     def _refresh_memory(self) -> None:
         if self.api:
@@ -1677,4 +1605,5 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self._poll_tasks.close()
+        self._network.close()
         event.accept()
