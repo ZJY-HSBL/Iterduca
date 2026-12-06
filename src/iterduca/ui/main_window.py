@@ -44,6 +44,7 @@ from iterduca.services.navigation_service import NAVIGATION_SECTIONS, navigation
 from iterduca.services.override_service import OverrideService
 from iterduca.services.profile_service import ProfileService
 from iterduca.services.restart_policy import CoreRestartPolicy
+from iterduca.services.session_tasks import SessionTaskScheduler, TaskResult
 from iterduca.services.settings_service import SettingsService
 from iterduca.services.subscription_service import SubscriptionService
 from iterduca.services.update_service import UpdateInfo, UpdateService
@@ -71,7 +72,7 @@ class UiBridge(QObject):
     latency = pyqtSignal(str, str, int)
     subscription_ready = pyqtSignal(str)
     subscription_error = pyqtSignal(str)
-    memory = pyqtSignal(int)
+    poll_result = pyqtSignal(object)
     rule_provider_updated = pyqtSignal(str)
     rule_provider_error = pyqtSignal(str)
     proxy_provider_updated = pyqtSignal(str)
@@ -121,6 +122,8 @@ class MainWindow(QMainWindow):
             self.settings.startup_enabled = self.startup_service.is_enabled()
         self.runtime_builder = RuntimeConfigBuilder(paths.runtime)
         self.bridge = UiBridge()
+        self._poll_tasks = SessionTaskScheduler(("memory", "connections"))
+        QApplication.instance().aboutToQuit.connect(self._poll_tasks.close)
         self.core = CoreManager(self.bridge.log.emit)
         self.system_proxy = SystemProxy(paths.proxy_state_file)
         self.api: MihomoApi | None = None
@@ -335,7 +338,9 @@ class MainWindow(QMainWindow):
         self.bridge.latency.connect(self._on_latency_result)
         self.bridge.subscription_ready.connect(self._on_subscription_ready)
         self.bridge.subscription_error.connect(self._on_subscription_error)
-        self.bridge.memory.connect(self.overview.set_memory)
+        self.bridge.poll_result.connect(
+            self._on_poll_result, Qt.ConnectionType.QueuedConnection
+        )
         self.bridge.rule_provider_updated.connect(self._on_rule_provider_updated)
         self.bridge.rule_provider_error.connect(self._on_rule_provider_error)
         self.bridge.proxy_provider_updated.connect(self._on_proxy_provider_updated)
@@ -590,7 +595,6 @@ class MainWindow(QMainWindow):
         self._memory_refresh_tick = 0
         self._traffic_history_tick = 0
         self._history_flush_tick = 0
-        self._memory_request_inflight = False
         self.health_timer = QTimer(self)
         self.health_timer.setInterval(1000)
         self.health_timer.timeout.connect(self._poll_core_state)
@@ -841,6 +845,7 @@ class MainWindow(QMainWindow):
             return False
 
     def stop_core(self) -> None:
+        self._poll_tasks.invalidate()
         self._restart_scheduled = False
         if self.traffic_monitor:
             self.traffic_monitor.stop()
@@ -1084,16 +1089,45 @@ class MainWindow(QMainWindow):
         if not self.api:
             self.connections.set_connections({})
             return
-        try:
-            self.connections.set_connections(self.api.connections())
-        except Exception as exc:
-            self._log(f"[connections] {exc}")
+        self._submit_controller_read("connections")
+
+    def _submit_controller_read(self, key: str) -> None:
+        # Capture the authenticated session, not the mutable UI API client.
+        base = f"http://127.0.0.1:{self.settings.controller_port}"
+        secret = self._controller_secret
+
+        def read() -> object:
+            client = MihomoApi(base, secret, timeout=2.0)
+            try:
+                if key == "connections":
+                    return client.connections()
+                return client.memory()
+            finally:
+                client.close()
+
+        self._poll_tasks.submit(key, read, self.bridge.poll_result.emit)
+
+    def _on_poll_result(self, result: object) -> None:
+        if (
+            not isinstance(result, TaskResult)
+            or not self._poll_tasks.is_current(result)
+            or self.api is None
+            or not self.core.running
+        ):
+            return
+        if result.error is not None:
+            self._log(f"[{result.key}] {result.error}")
+        elif result.key == "connections" and isinstance(result.value, dict):
+            self.connections.set_connections(result.value)
+        elif result.key == "memory" and isinstance(result.value, int):
+            self.overview.set_memory(result.value)
 
     def _close_connection(self, connection_id: str) -> None:
         if not self.api:
             return
         try:
             self.api.close_connection(connection_id)
+            self._poll_tasks.invalidate("connections")
             self._refresh_connections()
         except Exception as exc:
             QMessageBox.warning(self, "Close connection failed", str(exc))
@@ -1108,6 +1142,7 @@ class MainWindow(QMainWindow):
             for connection_id in ids:
                 self.api.close_connection(connection_id)
             self._log(f"[connections] Closed {len(ids)} visible connection(s).")
+            self._poll_tasks.invalidate("connections")
             self._refresh_connections()
         except Exception as exc:
             QMessageBox.warning(self, "Close connections failed", str(exc))
@@ -1117,6 +1152,7 @@ class MainWindow(QMainWindow):
             return
         try:
             self.api.close_all_connections()
+            self._poll_tasks.invalidate("connections")
             self._refresh_connections()
         except Exception as exc:
             QMessageBox.warning(self, "Close connections failed", str(exc))
@@ -1193,25 +1229,8 @@ class MainWindow(QMainWindow):
         self._log(f"[rule-providers] {message}")
 
     def _refresh_memory(self) -> None:
-        if not self.api or self._memory_request_inflight:
-            return
-        self._memory_request_inflight = True
-        base = f"http://127.0.0.1:{self.settings.controller_port}"
-        secret = self._controller_secret
-
-        def worker() -> None:
-            client = MihomoApi(base, secret, timeout=2.0)
-            try:
-                memory = client.memory()
-                if self.core.running:
-                    self.bridge.memory.emit(memory)
-            except Exception as exc:
-                self.bridge.log.emit(f"[memory] {exc}")
-            finally:
-                client.close()
-                self._memory_request_inflight = False
-
-        threading.Thread(target=worker, daemon=True).start()
+        if self.api:
+            self._submit_controller_read("memory")
 
     def _import_profile(self, path: str) -> None:
         try:
@@ -1606,4 +1625,5 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.stop_core()
+        self._poll_tasks.close()
         event.accept()

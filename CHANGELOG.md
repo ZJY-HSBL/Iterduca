@@ -4,6 +4,21 @@ All notable changes to Iterduca are documented here.
 
 The project follows Semantic Versioning.
 
+## [Unreleased] — v1.10.0 architecture
+
+### Changed
+
+- Introduce a bounded, session-aware background scheduler for Controller reads.
+- Move Connections and memory polling off the GUI thread; coalesce duplicate
+  reads and discard superseded results after core stop or restart.
+- Invalidate pending connection snapshots after successful connection-close
+  operations.
+
+### Tests
+
+- Add deterministic scheduler tests for deduplication, cancellation, session
+  invalidation, error handling, and shutdown.
+
 ## [1.9.0] - 2026-10-17
 
 ### Added
