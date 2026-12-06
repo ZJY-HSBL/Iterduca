@@ -48,6 +48,7 @@ The project follows Semantic Versioning.
 
 ### Tests
 
+- Add a Windows real-Mihomo acceptance workflow and JSON benchmark report.
 - Add eight backup validation/rollback cases and four Qt runtime integration tests.
 - Add eight update orchestration, candidate validation, rollback, and tamper tests.
 - Add six profile controller tests for serialization, partial failure,

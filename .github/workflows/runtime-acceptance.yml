@@ -1,0 +1,41 @@
+name: Runtime Acceptance
+
+on:
+  push:
+    branches:
+      - main
+      - "develop/**"
+    paths:
+      - "src/iterduca/**"
+      - "scripts/runtime_acceptance.py"
+      - ".github/workflows/runtime-acceptance.yml"
+      - "pyproject.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-runtime:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      QT_QPA_PLATFORM: offscreen
+      NO_PROXY: "127.0.0.1,localhost"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install application and benchmark dependencies
+        run: python -m pip install -e ".[dev]" "psutil>=6,<8"
+      - name: Run verified real-core acceptance
+        run: python scripts/runtime_acceptance.py --output build/runtime-acceptance.json
+      - name: Upload acceptance report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-acceptance-${{ github.sha }}
+          path: build/runtime-acceptance.json
+          if-no-files-found: warn
