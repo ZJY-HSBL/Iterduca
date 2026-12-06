@@ -36,8 +36,15 @@ The project follows Semantic Versioning.
   messages that may contain subscription credentials.
 - Reconfigure the subscription refresh timer after backup restoration.
 
+- Extract a single-flight UpdateController for application and managed core updates.
+- Validate staged Mihomo candidates before replacing the managed executable;
+  restore the previous binary if metadata commit fails.
+- Bind downloaded installers to the original release and verify SHA-256 again
+  before launch.
+
 ### Tests
 
+- Add eight update orchestration, candidate validation, rollback, and tamper tests.
 - Add six profile controller tests for serialization, partial failure,
   redaction, and resource lifecycle.
 - Add eight network controller test cases for dispatch, cancellation, queue

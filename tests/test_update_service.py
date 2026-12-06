@@ -271,3 +271,17 @@ def test_release_asset_digest_must_match_checksum_manifest(
             info,
             tmp_path,
         )
+
+
+def test_saved_installer_rejects_tampering(tmp_path):
+    path = tmp_path / "setup.exe"
+    path.write_bytes(b"original")
+    info = UpdateInfo(
+        "1.0.0", "1.1.0", True, "", installer_name=path.name,
+        installer_digest=hashlib.sha256(b"original").hexdigest(),
+    )
+    service = UpdateService("ZJY-HSBL/Iterduca", "1.0.0")
+    service.verify_saved_installer(path, info)
+    path.write_bytes(b"modified")
+    with pytest.raises(ValueError, match="SHA-256"):
+        service.verify_saved_installer(path, info)

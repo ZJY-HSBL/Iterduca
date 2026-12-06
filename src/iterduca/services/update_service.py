@@ -154,6 +154,20 @@ class UpdateService:
                 pass
             raise
 
+    def verify_saved_installer(self, path: Path, info: UpdateInfo) -> None:
+        if path.name != info.installer_name or not info.installer_digest:
+            raise ValueError("Installer identity does not match the verified release")
+        hasher = hashlib.sha256()
+        size = 0
+        with path.open("rb") as handle:
+            while chunk := handle.read(1024 * 1024):
+                size += len(chunk)
+                if size > self.MAX_INSTALLER_BYTES:
+                    raise ValueError("Installer exceeds the 256 MiB safety limit")
+                hasher.update(chunk)
+        if hasher.hexdigest() != info.installer_digest:
+            raise ValueError("Saved installer SHA-256 verification failed")
+
     def launch_installer(self, path: Path) -> None:
         executable = path.expanduser().resolve()
         if not executable.is_file():

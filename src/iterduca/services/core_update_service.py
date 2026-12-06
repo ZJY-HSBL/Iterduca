@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
+import tempfile
 import zipfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -97,9 +99,14 @@ class CoreUpdateService:
         self,
         release: CoreRelease,
         progress: ProgressCallback | None = None,
+        *,
+        validate: Callable[[Path], None] | None = None,
     ) -> Path:
-        archive_path = self.directory / ".mihomo-download.zip"
-        temporary_core = self.directory / ".mihomo.exe.tmp"
+        staging = Path(tempfile.mkdtemp(prefix=".mihomo-stage-", dir=self.directory))
+        archive_path = staging / "download.zip"
+        temporary_core = staging / "candidate.exe"
+        previous_core = staging / "previous.exe"
+        retain_staging = False
         hasher = hashlib.sha256()
         received = 0
 
@@ -122,7 +129,7 @@ class CoreUpdateService:
                         hasher.update(chunk)
                         target.write(chunk)
                         if progress and release.size > 0:
-                            progress(min(100, int(received * 100 / release.size)))
+                            progress(min(99, int(received * 100 / release.size)))
 
             if release.size > 0 and received != release.size:
                 raise ValueError(
@@ -151,17 +158,33 @@ class CoreUpdateService:
                 binary = archive.read(member)
 
             temporary_core.write_bytes(binary)
+            if validate is not None:
+                validate(temporary_core)
+
+            had_previous = self.managed_core.exists()
+            if had_previous:
+                shutil.copy2(self.managed_core, previous_core)
             temporary_core.replace(self.managed_core)
-            self._write_metadata(release)
+            try:
+                self._write_metadata(release)
+            except Exception:
+                try:
+                    if had_previous:
+                        previous_core.replace(self.managed_core)
+                    else:
+                        self.managed_core.unlink()
+                except OSError as rollback_error:
+                    retain_staging = True
+                    raise RuntimeError(
+                        f"Core rollback failed; recovery files retained in {staging}"
+                    ) from rollback_error
+                raise
             if progress:
                 progress(100)
             return self.managed_core
         finally:
-            for path in (archive_path, temporary_core):
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
+            if not retain_staging:
+                shutil.rmtree(staging, ignore_errors=True)
 
     def installed_release(self) -> CoreRelease | None:
         if not self.metadata_file.exists() or not self.managed_core.exists():

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import threading
 import time
 from pathlib import Path
 
@@ -50,6 +49,7 @@ from iterduca.services.core_lifecycle import CoreLifecycle, CoreState, attempt_c
 from iterduca.services.session_tasks import SessionTaskScheduler, TaskResult
 from iterduca.services.settings_service import SettingsService
 from iterduca.services.subscription_service import SubscriptionService
+from iterduca.services.update_controller import UpdateController, UpdateResult, VerifiedInstaller
 from iterduca.services.update_service import UpdateInfo, UpdateService
 from iterduca.system.privilege import is_elevated, relaunch_elevated
 from iterduca.system.proxy import SystemProxy
@@ -76,12 +76,7 @@ class UiBridge(QObject):
     profile_result = pyqtSignal(object)
     poll_result = pyqtSignal(object)
     update_result = pyqtSignal(object)
-    update_error = pyqtSignal(str)
-    update_installer_ready = pyqtSignal(str)
-    core_release_status = pyqtSignal(object)
     core_update_progress = pyqtSignal(int)
-    core_update_error = pyqtSignal(str)
-    core_install_done = pyqtSignal(object)
 
 
 class MainWindow(QMainWindow):
@@ -128,6 +123,10 @@ class MainWindow(QMainWindow):
         QApplication.instance().aboutToQuit.connect(self._network.close)
         QApplication.instance().aboutToQuit.connect(self._profiles.close)
         self.core = CoreManager(self.bridge.log.emit)
+        self._updates = UpdateController(
+            self.update_service, self.core_update_service, self.core.version
+        )
+        QApplication.instance().aboutToQuit.connect(self._updates.close)
         self.system_proxy = SystemProxy(paths.proxy_state_file)
         self.api: MihomoApi | None = None
         self.traffic_monitor: TrafficMonitor | None = None
@@ -136,8 +135,6 @@ class MainWindow(QMainWindow):
         self._system_proxy_active = False
         self._latest_traffic = (0, 0)
         self._latest_update: UpdateInfo | None = None
-        self._update_download_inflight = False
-        self._core_update_inflight = False
         self._latest_core_release: CoreRelease | None = None
         self._restart_policy = CoreRestartPolicy(
             max_attempts=3,
@@ -349,15 +346,12 @@ class MainWindow(QMainWindow):
         self.bridge.poll_result.connect(
             self._on_poll_result, Qt.ConnectionType.QueuedConnection
         )
-        self.bridge.update_result.connect(self._on_update_result)
-        self.bridge.update_error.connect(self._on_update_error)
-        self.bridge.update_installer_ready.connect(self._on_update_installer_ready)
-        self.bridge.core_release_status.connect(self._on_core_release_status)
+        self.bridge.update_result.connect(
+            self._on_update_event, Qt.ConnectionType.QueuedConnection
+        )
         self.bridge.core_update_progress.connect(
             self.settings_page.set_core_update_progress
         )
-        self.bridge.core_update_error.connect(self._on_core_update_error)
-        self.bridge.core_install_done.connect(self._on_core_install_done)
 
     def _restore_recent_logs(self) -> None:
         for line in self.log_service.tail():
@@ -389,19 +383,31 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Clear logs", str(exc))
 
     def _check_for_updates(self) -> None:
-        self._latest_update = None
-        self.tools.set_update_status(
-            "Checking GitHub Releases…",
-            install_enabled=False,
-        )
+        if self._updates.check_app(self.bridge.update_result.emit):
+            self._latest_update = None
+            self.tools.set_update_status("Checking GitHub Releases…", install_enabled=False)
 
-        def worker() -> None:
-            try:
-                self.bridge.update_result.emit(self.update_service.check())
-            except Exception as exc:
-                self.bridge.update_error.emit(str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
+    def _on_update_event(self, result: object) -> None:
+        if not isinstance(result, UpdateResult) or not self._updates.is_current(result):
+            return
+        try:
+            if result.kind.startswith("core-"):
+                self.settings_page.set_core_update_busy(False)
+            if result.error:
+                if result.kind.startswith("core-"):
+                    self._on_core_update_error(result.error)
+                else:
+                    self._on_update_error(result.error)
+            elif result.kind == "app-check":
+                self._on_update_result(result.value)
+            elif result.kind == "app-download" and isinstance(result.value, VerifiedInstaller):
+                self._on_update_installer_ready(result.value)
+            elif result.kind == "core-check":
+                self._on_core_release_status(result.value)
+            elif result.kind == "core-install":
+                self._on_core_install_done(result.value)
+        finally:
+            self._updates.acknowledge(result)
 
     def _on_update_result(self, result: object) -> None:
         if not isinstance(result, UpdateInfo):
@@ -429,46 +435,29 @@ class MainWindow(QMainWindow):
 
     def _install_application_update(self) -> None:
         info = self._latest_update
+        if self._updates.busy:
+            return
         if info is None or not info.available:
             self.tools.set_update_status(
-                "Check for updates before downloading.",
-                install_enabled=False,
+                "Check for updates before downloading.", install_enabled=False
             )
             return
-        if self._update_download_inflight:
-            return
-
         answer = QMessageBox.question(
-            self,
-            "Install Iterduca update",
+            self, "Install Iterduca update",
             f"Download and verify Iterduca v{info.latest_version} Setup?",
         )
-        if answer != QMessageBox.StandardButton.Yes:
+        if answer != QMessageBox.StandardButton.Yes or info != self._latest_update:
             return
+        if self._updates.download_app(
+            info, self.paths.root / "updates", self.bridge.update_result.emit
+        ):
+            self.tools.set_update_status(
+                f"Downloading Iterduca v{info.latest_version}…", install_enabled=False
+            )
 
-        self._update_download_inflight = True
-        self.tools.set_update_status(
-            f"Downloading Iterduca v{info.latest_version}…",
-            install_enabled=False,
-        )
-
-        def worker() -> None:
-            try:
-                path = self.update_service.download_verified_installer(
-                    info,
-                    self.paths.root / "updates",
-                )
-                self.bridge.update_installer_ready.emit(str(path))
-            except Exception as exc:
-                self.bridge.update_error.emit(str(exc))
-            finally:
-                self._update_download_inflight = False
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_update_installer_ready(self, path: str) -> None:
-        info = self._latest_update
-        version = info.latest_version if info is not None else "new"
+    def _on_update_installer_ready(self, installer: VerifiedInstaller) -> None:
+        path = installer.path
+        version = installer.info.latest_version
         answer = QMessageBox.question(
             self,
             "Install verified update",
@@ -491,9 +480,10 @@ class MainWindow(QMainWindow):
         try:
             if not self.stop_core():
                 return
+            self.update_service.verify_saved_installer(path, installer.info)
+            self.update_service.launch_installer(path)
             self._force_quit = True
             self.tray.hide()
-            self.update_service.launch_installer(Path(path))
             QApplication.quit()
         except Exception as exc:
             self.tools.set_update_status(
@@ -555,7 +545,7 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
-        if not self._profile_idle():
+        if not self._update_idle() or not self._profile_idle():
             return
         try:
             if not self.stop_core():
@@ -726,7 +716,7 @@ class MainWindow(QMainWindow):
         self.raise_()
 
     def _quit_from_tray(self) -> None:
-        if not self._profile_idle() or not self.stop_core():
+        if not self._update_idle() or not self._profile_idle() or not self.stop_core():
             return
         self._force_quit = True
         self.tray.hide()
@@ -795,7 +785,7 @@ class MainWindow(QMainWindow):
     def _restart_core_after_crash(self, ticket: int) -> None:
         if not self._lifecycle.recovery_is_current(ticket):
             return
-        if not self.settings.restart_core_on_crash or self._core_update_inflight:
+        if not self.settings.restart_core_on_crash or self._updates.core_busy:
             self.stop_core()
             return
         self._start_core(interactive=False, source="crash recovery")
@@ -803,7 +793,7 @@ class MainWindow(QMainWindow):
     def _start_core(self, *, interactive: bool, source: str) -> bool:
         if self._lifecycle.state is CoreState.RUNNING and self.core.running:
             return True
-        if self._core_update_inflight or not self._lifecycle.begin_start():
+        if self._updates.core_busy or not self._lifecycle.begin_start():
             return False
         self._render_core_state("Validating configuration and starting Mihomo…")
         try:
@@ -1341,46 +1331,20 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.settings_page.set_core_status(f"Version check failed: {exc}")
 
+    def _update_idle(self) -> bool:
+        if not self._updates.busy:
+            return True
+        QMessageBox.warning(self, "Updates", "An update operation is active; retry after it finishes.")
+        return False
+
     def _check_latest_core(self) -> None:
-        if self._core_update_inflight:
-            return
-        self._core_update_inflight = True
-        self.settings_page.set_core_update_busy(True)
-        self.settings_page.set_core_update_progress(0)
-        self.settings_page.set_core_update_status("Checking official Mihomo release…")
-
-        core_path = self.settings.core_file
-
-        def worker() -> None:
-            try:
-                release = self.core_update_service.latest_windows_amd64()
-                current_output = ""
-                if core_path is not None and core_path.is_file():
-                    try:
-                        current_output = self.core.version(core_path)
-                    except Exception:
-                        current_output = ""
-                current_version = self.core_update_service.parse_version_output(
-                    current_output
-                )
-                available = (
-                    current_version is None
-                    or self.core_update_service.is_newer_than_output(
-                        release,
-                        current_output,
-                    )
-                )
-                self.bridge.core_release_status.emit(
-                    (release, current_version, available)
-                )
-            except Exception as exc:
-                self.bridge.core_update_error.emit(str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
+        if self._updates.check_core(self.settings.core_file, self.bridge.update_result.emit):
+            self._latest_core_release = None
+            self.settings_page.set_core_update_busy(True)
+            self.settings_page.set_core_update_progress(0)
+            self.settings_page.set_core_update_status("Checking official Mihomo release…")
 
     def _on_core_release_status(self, payload: object) -> None:
-        self._core_update_inflight = False
-        self.settings_page.set_core_update_busy(False)
         if not isinstance(payload, tuple) or len(payload) != 3:
             return
         release, current_version, available = payload
@@ -1400,68 +1364,40 @@ class MainWindow(QMainWindow):
         )
 
     def _install_latest_core(self) -> None:
-        if self.core.running or not self._lifecycle.can_start or self._lifecycle.state is CoreState.RECOVERING:
+        if self._updates.busy:
+            return
+        if (
+            self.core.running or not self._lifecycle.can_start
+            or self._lifecycle.state is CoreState.RECOVERING
+        ):
             QMessageBox.warning(
-                self,
-                "Core update",
-                "Stop the Mihomo core before installing a managed Core update.",
+                self, "Core update", "Stop the Mihomo core before installing a managed Core update."
             )
             return
         release = self._latest_core_release
-        if release is None or self._core_update_inflight:
+        if release is None:
             return
-
         size_mb = release.size / (1024 * 1024)
         answer = QMessageBox.question(
-            self,
-            "Install Mihomo Core",
-            f"Download and install official Mihomo v{release.version} "
-            f"({size_mb:.1f} MB)?\n\n"
-            "The release asset will be SHA-256 verified before installation.",
+            self, "Install Mihomo Core",
+            f"Download and install official Mihomo v{release.version} ({size_mb:.1f} MB)?\n\n"
+            "The archive and candidate version will be verified before replacement.",
         )
-        if answer != QMessageBox.StandardButton.Yes:
+        if (
+            answer != QMessageBox.StandardButton.Yes
+            or release != self._latest_core_release
+            or self.core.running or not self._lifecycle.can_start
+            or self._lifecycle.state is CoreState.RECOVERING
+        ):
             return
-
-        self._core_update_inflight = True
-        self.settings_page.set_core_update_busy(True)
-        self.settings_page.set_core_update_progress(0)
-        self.settings_page.set_core_update_status(
-            f"Downloading Mihomo v{release.version}…"
-        )
-
-        def worker() -> None:
-            try:
-                path = self.core_update_service.install(
-                    release,
-                    self.bridge.core_update_progress.emit,
-                )
-                version_output = self.core.version(path)
-                installed_version = (
-                    self.core_update_service.parse_version_output(version_output)
-                )
-                if installed_version != release.version:
-                    try:
-                        path.unlink()
-                    except OSError:
-                        pass
-                    try:
-                        self.core_update_service.metadata_file.unlink()
-                    except OSError:
-                        pass
-                    raise RuntimeError(
-                        "Installed Mihomo version does not match the verified release"
-                    )
-                self.bridge.core_install_done.emit(
-                    (str(path), release.version, version_output)
-                )
-            except Exception as exc:
-                self.bridge.core_update_error.emit(str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
+        if self._updates.install_core(
+            release, self.bridge.core_update_progress.emit, self.bridge.update_result.emit
+        ):
+            self.settings_page.set_core_update_busy(True)
+            self.settings_page.set_core_update_progress(0)
+            self.settings_page.set_core_update_status(f"Downloading Mihomo v{release.version}…")
 
     def _on_core_install_done(self, payload: object) -> None:
-        self._core_update_inflight = False
-        self.settings_page.set_core_update_busy(False)
         if not isinstance(payload, tuple) or len(payload) != 3:
             return
         path, version, version_output = payload
@@ -1477,8 +1413,6 @@ class MainWindow(QMainWindow):
         self._log(f"[core-update] Installed verified Mihomo v{version}.")
 
     def _on_core_update_error(self, message: str) -> None:
-        self._core_update_inflight = False
-        self.settings_page.set_core_update_busy(False)
         self.settings_page.set_core_update_status(
             f"Core update failed: {message}",
             install_enabled=self._latest_core_release is not None,
@@ -1526,7 +1460,7 @@ class MainWindow(QMainWindow):
         if is_elevated():
             self._refresh_tun_status()
             return
-        if not self._profile_idle() or not self.stop_core():
+        if not self._update_idle() or not self._profile_idle() or not self.stop_core():
             return
         if not relaunch_elevated():
             QMessageBox.warning(
@@ -1599,9 +1533,10 @@ class MainWindow(QMainWindow):
             self.hide()
             event.ignore()
             return
-        if not self._profile_idle() or not self.stop_core():
+        if not self._update_idle() or not self._profile_idle() or not self.stop_core():
             event.ignore()
             return
+        self._updates.close()
         self._profiles.close()
         self._poll_tasks.close()
         self._network.close()

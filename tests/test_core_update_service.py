@@ -173,3 +173,44 @@ def test_version_output_comparison() -> None:
         release,
         "Mihomo Meta v1.19.32 windows amd64",
     ) is False
+
+
+def test_candidate_failure_preserves_existing_core(tmp_path, monkeypatch):
+    service = CoreUpdateService(tmp_path / "core")
+    service.managed_core.write_bytes(b"old")
+    service.metadata_file.write_text('{"version":"old"}', encoding="utf-8")
+    archive = make_zip(b"new")
+    release = CoreRelease("1.2.3", "v1.2.3", "core.zip", "https://github.com/a",
+                          hashlib.sha256(archive).hexdigest(), len(archive))
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: FakeStreamResponse(archive))
+
+    def validate(candidate):
+        assert candidate.suffix == ".exe"
+        assert candidate.read_bytes() == b"new"
+        assert service.managed_core.read_bytes() == b"old"
+        raise RuntimeError("invalid candidate")
+
+    with pytest.raises(RuntimeError, match="invalid candidate"):
+        service.install(release, validate=validate)
+    assert service.managed_core.read_bytes() == b"old"
+    assert service.metadata_file.read_text(encoding="utf-8") == '{"version":"old"}'
+
+
+def test_metadata_failure_restores_previous_binary(tmp_path, monkeypatch):
+    service = CoreUpdateService(tmp_path / "core")
+    service.managed_core.write_bytes(b"old")
+    service.metadata_file.write_text('{"version":"old"}', encoding="utf-8")
+    archive = make_zip(b"new")
+    release = CoreRelease("1.2.3", "v1.2.3", "core.zip", "https://github.com/a",
+                          hashlib.sha256(archive).hexdigest(), len(archive))
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: FakeStreamResponse(archive))
+
+    def fail(release):
+        assert service.managed_core.read_bytes() == b"new"
+        raise OSError("metadata write failed")
+
+    monkeypatch.setattr(service, "_write_metadata", fail)
+    with pytest.raises(OSError, match="metadata write failed"):
+        service.install(release, validate=lambda path: None)
+    assert service.managed_core.read_bytes() == b"old"
+    assert service.metadata_file.read_text(encoding="utf-8") == '{"version":"old"}'
