@@ -30,8 +30,16 @@ The project follows Semantic Versioning.
 - Deduplicate active operations, reject queue overflow, cancel queued work on
   stop, and ignore retired session results.
 
+- Serialize subscription writes through ProfileController; guard import,
+  deletion, backup, and exit while a profile operation is active.
+- Continue bulk updates after individual failures and redact remote error
+  messages that may contain subscription credentials.
+- Reconfigure the subscription refresh timer after backup restoration.
+
 ### Tests
 
+- Add six profile controller tests for serialization, partial failure,
+  redaction, and resource lifecycle.
 - Add eight network controller test cases for dispatch, cancellation, queue
   limits, errors, and shutdown.
 - Add eight lifecycle and cleanup regression tests.

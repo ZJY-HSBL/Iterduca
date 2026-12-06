@@ -42,6 +42,7 @@ from iterduca.services.network_controller import NetworkController, NetworkResul
 from iterduca.services.network_service import find_port_conflicts
 from iterduca.services.navigation_service import NAVIGATION_SECTIONS, navigation_items
 from iterduca.services.override_service import OverrideService
+from iterduca.services.profile_controller import ProfileController, ProfileResult
 from iterduca.services.profile_service import ProfileService
 from iterduca.services.restart_policy import CoreRestartPolicy
 from iterduca.services.controller_reads import ControllerReadSession, POLL_KEYS
@@ -72,8 +73,7 @@ class UiBridge(QObject):
     log = pyqtSignal(str)
     traffic = pyqtSignal(object, int, int)
     network_result = pyqtSignal(object)
-    subscription_ready = pyqtSignal(str)
-    subscription_error = pyqtSignal(str)
+    profile_result = pyqtSignal(object)
     poll_result = pyqtSignal(object)
     update_result = pyqtSignal(object)
     update_error = pyqtSignal(str)
@@ -97,6 +97,9 @@ class MainWindow(QMainWindow):
         self.log_service = LogService(paths.logs)
         self.history_service = HistoryService(paths.metrics_file)
         self.backup_service = BackupService(paths)
+        self._profiles = ProfileController(
+            self.profile_service, self.subscription_service, self.backup_service
+        )
         self.diagnostics_service = DiagnosticsService(paths)
         self.update_service = UpdateService("ZJY-HSBL/Iterduca", APP_VERSION)
         self.core_update_service = CoreUpdateService(paths.root / "core")
@@ -123,6 +126,7 @@ class MainWindow(QMainWindow):
         self._read_session: ControllerReadSession | None = None
         QApplication.instance().aboutToQuit.connect(self._poll_tasks.close)
         QApplication.instance().aboutToQuit.connect(self._network.close)
+        QApplication.instance().aboutToQuit.connect(self._profiles.close)
         self.core = CoreManager(self.bridge.log.emit)
         self.system_proxy = SystemProxy(paths.proxy_state_file)
         self.api: MihomoApi | None = None
@@ -133,7 +137,6 @@ class MainWindow(QMainWindow):
         self._latest_traffic = (0, 0)
         self._latest_update: UpdateInfo | None = None
         self._update_download_inflight = False
-        self._subscription_update_inflight = False
         self._core_update_inflight = False
         self._latest_core_release: CoreRelease | None = None
         self._restart_policy = CoreRestartPolicy(
@@ -340,8 +343,9 @@ class MainWindow(QMainWindow):
         self.bridge.network_result.connect(
             self._on_network_result, Qt.ConnectionType.QueuedConnection
         )
-        self.bridge.subscription_ready.connect(self._on_subscription_ready)
-        self.bridge.subscription_error.connect(self._on_subscription_error)
+        self.bridge.profile_result.connect(
+            self._on_profile_result, Qt.ConnectionType.QueuedConnection
+        )
         self.bridge.poll_result.connect(
             self._on_poll_result, Qt.ConnectionType.QueuedConnection
         )
@@ -478,6 +482,12 @@ class MainWindow(QMainWindow):
             )
             return
 
+        if not self._profile_idle():
+            self.tools.set_update_status(
+                f"Verified installer saved to: {path}; retry after profile operations.",
+                install_enabled=True,
+            )
+            return
         try:
             if not self.stop_core():
                 return
@@ -516,14 +526,14 @@ class MainWindow(QMainWindow):
         if not path:
             return
         try:
-            self.backup_service.export(Path(path))
+            self._profiles.export_backup(Path(path))
             QMessageBox.information(
                 self,
                 "Backup",
                 "Backup exported. Keep it private because Profile files may contain "
                 "proxy credentials.",
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             QMessageBox.warning(self, "Backup", str(exc))
 
     def _restore_backup(self) -> None:
@@ -545,10 +555,12 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
+        if not self._profile_idle():
+            return
         try:
             if not self.stop_core():
                 return
-            self.backup_service.restore(Path(path))
+            self._profiles.restore_backup(Path(path))
             self.settings = self.settings_service.load()
 
             if self.startup_service.supported:
@@ -559,13 +571,14 @@ class MainWindow(QMainWindow):
             self._refresh_profiles()
             self._load_overrides()
             self._refresh_tun_status()
+            self._configure_subscription_timer()
             self._log("[backup] Configuration backup restored.")
             QMessageBox.information(
                 self,
                 "Restore backup",
                 "Backup restored successfully.",
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, RuntimeError) as exc:
             QMessageBox.warning(self, "Restore backup", str(exc))
 
     def _export_diagnostics(self) -> None:
@@ -713,7 +726,7 @@ class MainWindow(QMainWindow):
         self.raise_()
 
     def _quit_from_tray(self) -> None:
-        if not self.stop_core():
+        if not self._profile_idle() or not self.stop_core():
             return
         self._force_quit = True
         self.tray.hide()
@@ -1206,9 +1219,17 @@ class MainWindow(QMainWindow):
         if self.api:
             self._submit_controller_read("memory")
 
+    def _profile_idle(self) -> bool:
+        if not self._profiles.busy:
+            return True
+        QMessageBox.warning(self, "Profiles", "A profile operation is active; retry after it finishes.")
+        return False
+
     def _import_profile(self, path: str) -> None:
+        if not self._profile_idle():
+            return
         try:
-            profile = self.profile_service.import_file(Path(path))
+            profile = self._profiles.import_file(Path(path))
             self.settings.active_profile = profile.name
             self.settings_service.save(self.settings)
             self._refresh_profiles()
@@ -1216,6 +1237,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Import failed", str(exc))
 
     def _set_active_profile(self, filename: str) -> None:
+        if not self._profile_idle():
+            return
         self.settings.active_profile = filename
         self.settings_service.save(self.settings)
         self._refresh_profiles()
@@ -1229,84 +1252,59 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
 
+        if not self._profile_idle():
+            return
         try:
             if filename == self.settings.active_profile:
                 if not self.stop_core():
                     return
                 self.settings.active_profile = ""
                 self.settings_service.save(self.settings)
-            self.profile_service.delete(filename)
-            self.subscription_service.forget(filename)
+            self._profiles.delete(filename)
             self._refresh_profiles()
         except Exception as exc:
             QMessageBox.warning(self, "Delete failed", str(exc))
 
     def _add_subscription(self, url: str) -> None:
-        self._run_subscription_task(lambda: self.subscription_service.add(url))
+        self._submit_profile("add", url)
 
     def _update_subscription(self, profile_name: str) -> None:
-        self._run_subscription_task(
-            lambda: self.subscription_service.update(profile_name)
-        )
+        self._submit_profile("update", profile_name)
 
     def _update_all_subscriptions(self, background: bool = False) -> None:
-        if self._subscription_update_inflight:
-            if not background:
-                self._log("[subscription] An update-all task is already running.")
+        self._submit_profile("update-all", "", background=background)
+
+    def _submit_profile(
+        self, operation: str, value: str, *, background: bool = False
+    ) -> None:
+        accepted = self._profiles.submit(
+            operation, value, self.bridge.profile_result.emit, background=background
+        )
+        if not accepted and not background:
+            self._log("[subscription] A profile operation is already active.")
+
+    def _on_profile_result(self, result: object) -> None:
+        if not isinstance(result, ProfileResult) or not self._profiles.acknowledge(result.ticket):
             return
-
-        self._subscription_update_inflight = True
-
-        def worker() -> None:
-            try:
-                infos = self.subscription_service.update_all()
-                for info in infos:
-                    self.bridge.subscription_ready.emit(info.profile_name)
-                self.bridge.log.emit(
-                    f"[subscription] Bulk update complete: {len(infos)} profile(s)."
-                )
-            except Exception as exc:
-                if background:
-                    self.bridge.log.emit(
-                        f"[subscription] Automatic update failed: {exc}"
-                    )
-                else:
-                    self.bridge.subscription_error.emit(str(exc))
-            finally:
-                self._subscription_update_inflight = False
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _run_subscription_task(self, operation) -> None:
-        def worker() -> None:
-            try:
-                info = operation()
-                self.bridge.subscription_ready.emit(info.profile_name)
-            except Exception as exc:
-                self.bridge.subscription_error.emit(str(exc))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_subscription_ready(self, profile_name: str) -> None:
-        if not self.settings.active_profile:
-            self.settings.active_profile = profile_name
+        if result.updated and not self.settings.active_profile:
+            self.settings.active_profile = result.updated[0]
             self.settings_service.save(self.settings)
         self._refresh_profiles()
-        self._log(f"[subscription] Updated {profile_name}")
-
-    def _on_subscription_error(self, message: str) -> None:
-        QMessageBox.warning(self, "Subscription failed", message)
+        self._log(
+            f"[subscription] {result.operation}: "
+            f"{len(result.updated)} updated, {len(result.failures)} failed."
+        )
+        if result.failures:
+            message = "\n".join(result.failures)
+            self._log(f"[subscription] {message}")
+            if not result.background:
+                QMessageBox.warning(self, "Subscription update", message)
 
     def _refresh_profiles(self) -> None:
-        subscriptions = {
-            item.profile_name: item
-            for item in self.subscription_service.list()
-        }
-        self.profiles.set_profiles(
-            self.profile_service.list_profiles(),
-            self.settings.active_profile,
-            subscriptions,
-        )
+        if self._profiles.busy:
+            return
+        profiles, subscriptions = self._profiles.snapshot()
+        self.profiles.set_profiles(profiles, self.settings.active_profile, subscriptions)
 
     def _load_overrides(self) -> None:
         try:
@@ -1528,7 +1526,7 @@ class MainWindow(QMainWindow):
         if is_elevated():
             self._refresh_tun_status()
             return
-        if not self.stop_core():
+        if not self._profile_idle() or not self.stop_core():
             return
         if not relaunch_elevated():
             QMessageBox.warning(
@@ -1601,9 +1599,10 @@ class MainWindow(QMainWindow):
             self.hide()
             event.ignore()
             return
-        if not self.stop_core():
+        if not self._profile_idle() or not self.stop_core():
             event.ignore()
             return
+        self._profiles.close()
         self._poll_tasks.close()
         self._network.close()
         event.accept()
