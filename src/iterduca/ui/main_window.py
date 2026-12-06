@@ -45,6 +45,7 @@ from iterduca.services.override_service import OverrideService
 from iterduca.services.profile_service import ProfileService
 from iterduca.services.restart_policy import CoreRestartPolicy
 from iterduca.services.controller_reads import ControllerReadSession, POLL_KEYS
+from iterduca.services.core_lifecycle import CoreLifecycle, CoreState, attempt_cleanup
 from iterduca.services.session_tasks import SessionTaskScheduler, TaskResult
 from iterduca.services.settings_service import SettingsService
 from iterduca.services.subscription_service import SubscriptionService
@@ -69,7 +70,7 @@ from iterduca.ui.widgets.quick_switcher import QuickSwitcher
 
 class UiBridge(QObject):
     log = pyqtSignal(str)
-    traffic = pyqtSignal(int, int)
+    traffic = pyqtSignal(object, int, int)
     latency = pyqtSignal(str, str, int)
     subscription_ready = pyqtSignal(str)
     subscription_error = pyqtSignal(str)
@@ -141,7 +142,7 @@ class MainWindow(QMainWindow):
             max_attempts=3,
             window_seconds=60,
         )
-        self._restart_scheduled = False
+        self._lifecycle = CoreLifecycle()
 
         proxy_recovery_message = ""
         try:
@@ -170,7 +171,10 @@ class MainWindow(QMainWindow):
         self._build_health_timer()
         self._build_subscription_timer()
         if self.settings.auto_start_core:
-            QTimer.singleShot(300, self._auto_start_core)
+            generation = self._lifecycle.generation
+            QTimer.singleShot(
+                300, lambda: self._auto_start_core(generation)
+            )
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -479,7 +483,8 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            self.stop_core()
+            if not self.stop_core():
+                return
             self._force_quit = True
             self.tray.hide()
             self.update_service.launch_installer(Path(path))
@@ -545,7 +550,8 @@ class MainWindow(QMainWindow):
             return
 
         try:
-            self.stop_core()
+            if not self.stop_core():
+                return
             self.backup_service.restore(Path(path))
             self.settings = self.settings_service.load()
 
@@ -617,18 +623,12 @@ class MainWindow(QMainWindow):
         self.subscription_timer.start()
 
     def _poll_core_state(self) -> None:
-        has_runtime_state = (
-            self.api is not None
-            or self.traffic_monitor is not None
-            or self._system_proxy_active
-        )
-        if has_runtime_state and not self.core.running:
-            should_restart = self.settings.restart_core_on_crash
-            self._log("[core] Mihomo exited unexpectedly; runtime state restored.")
-            self._notify("Mihomo Core exited", "Iterduca restored the owned runtime state.")
-            self.stop_core()
-            if should_restart:
-                self._schedule_core_restart()
+        if self._lifecycle.state is CoreState.RUNNING and not self.core.running:
+            self._log("[core] Mihomo exited unexpectedly.")
+            if self._stop_core(failed=True, detail="Mihomo exited unexpectedly."):
+                self._notify("Mihomo Core exited", "Iterduca restored the owned runtime state.")
+                if self.settings.restart_core_on_crash:
+                    self._schedule_core_restart()
             return
 
         if self.api:
@@ -717,8 +717,9 @@ class MainWindow(QMainWindow):
         self.raise_()
 
     def _quit_from_tray(self) -> None:
+        if not self.stop_core():
+            return
         self._force_quit = True
-        self.stop_core()
         self.tray.hide()
         QApplication.quit()
 
@@ -738,41 +739,64 @@ class MainWindow(QMainWindow):
     def start_core(self) -> None:
         self._start_core(interactive=True, source="manual")
 
-    def _auto_start_core(self) -> None:
-        if not self.settings.auto_start_core or self.core.running:
+    def _auto_start_core(self, generation: int) -> None:
+        if (
+            generation != self._lifecycle.generation
+            or not self.settings.auto_start_core
+            or self.core.running
+        ):
             return
         self._log("[core] Auto-starting Mihomo Core.")
         self._start_core(interactive=False, source="auto-start")
 
+    def _render_core_state(self, detail: str = "") -> None:
+        lifecycle = self._lifecycle
+        self.overview.set_lifecycle(
+            lifecycle.state, detail, lifecycle.can_start, lifecycle.can_stop
+        )
+        if hasattr(self, "tray"):
+            self.tray.setToolTip(f"Iterduca — Core {lifecycle.state.value}")
+            self.tray_start_action.setEnabled(lifecycle.can_start)
+            self.tray_stop_action.setEnabled(lifecycle.can_stop)
+
     def _schedule_core_restart(self) -> None:
-        if self._restart_scheduled or not self.settings.restart_core_on_crash:
+        if (
+            self._lifecycle.state is not CoreState.FAILED
+            or self._lifecycle.cleanup_pending
+            or not self.settings.restart_core_on_crash
+        ):
             return
         if not self._restart_policy.allow():
             message = "Automatic restart suppressed after 3 attempts within 60 seconds."
             self._log(f"[core] {message}")
             self._notify("Core recovery paused", message)
             return
-        self._restart_scheduled = True
+        ticket = self._lifecycle.schedule_recovery()
+        if ticket is None:
+            return
         remaining = self._restart_policy.remaining()
+        self._render_core_state("Automatic restart scheduled in 3 seconds.")
         self._log(
             "[core] Scheduling automatic restart in 3 seconds "
             f"({remaining} attempt(s) remain in the current window)."
         )
         self._notify("Core recovery", "Restarting Mihomo in 3 seconds.")
-        QTimer.singleShot(3000, self._restart_core_after_crash)
+        QTimer.singleShot(3000, lambda: self._restart_core_after_crash(ticket))
 
-    def _restart_core_after_crash(self) -> None:
-        if not self._restart_scheduled:
+    def _restart_core_after_crash(self, ticket: int) -> None:
+        if not self._lifecycle.recovery_is_current(ticket):
             return
-        self._restart_scheduled = False
-        if not self.settings.restart_core_on_crash or self.core.running:
+        if not self.settings.restart_core_on_crash or self._core_update_inflight:
+            self.stop_core()
             return
         self._start_core(interactive=False, source="crash recovery")
 
     def _start_core(self, *, interactive: bool, source: str) -> bool:
-        if self.core.running:
-            self._set_tray_running(True)
+        if self._lifecycle.state is CoreState.RUNNING and self.core.running:
             return True
+        if self._core_update_inflight or not self._lifecycle.begin_start():
+            return False
+        self._render_core_state("Validating configuration and starting Mihomo…")
         try:
             executable = self.settings.core_file
             if executable is None:
@@ -810,9 +834,13 @@ class MainWindow(QMainWindow):
             self.core.start(executable, runtime.path, self.paths.runtime)
             self._wait_for_controller()
             if self.settings.system_proxy_enabled and not self.settings.tun_enabled:
-                self.system_proxy.enable("127.0.0.1", self.settings.mixed_port)
+                # Mark ownership before enabling so a partial write is restored.
                 self._system_proxy_active = True
+                self.system_proxy.enable("127.0.0.1", self.settings.mixed_port)
             self._start_traffic()
+            if not self.core.running:
+                raise RuntimeError("Mihomo exited before startup completed.")
+            self._lifecycle.started()
             self._refresh_proxies()
             self._refresh_proxy_providers()
             self._refresh_connections()
@@ -823,16 +851,14 @@ class MainWindow(QMainWindow):
                 f"127.0.0.1:{self.settings.mixed_port} · "
                 f"{self.settings.mode.upper()}"
             )
-            self.overview.set_running(True, detail)
-            self._set_tray_running(True)
+            self._render_core_state(detail)
             self._refresh_tun_status()
             if not interactive:
                 self._log(f"[core] Mihomo Core started by {source}.")
                 self._notify("Mihomo Core running", f"Started by {source}.")
             return True
         except Exception as exc:
-            self.stop_core()
-            self.overview.set_running(False, str(exc))
+            self._stop_core(failed=True, detail=str(exc))
             if interactive:
                 QMessageBox.critical(self, "Unable to start", str(exc))
             else:
@@ -840,21 +866,40 @@ class MainWindow(QMainWindow):
                 self._notify("Mihomo Core start failed", str(exc))
             return False
 
-    def stop_core(self) -> None:
+    def stop_core(self) -> bool:
+        return self._stop_core()
+
+    def _stop_core(self, *, failed: bool = False, detail: str = "") -> bool:
+        self._lifecycle.begin_stop()
+        self._render_core_state("Restoring owned runtime resources…")
         self._poll_tasks.invalidate()
         self._read_session = None
-        self._restart_scheduled = False
-        if self.traffic_monitor:
-            self.traffic_monitor.stop()
-            self.traffic_monitor = None
-        if self.api:
-            self.api.close()
-            self.api = None
-        if self._system_proxy_active:
-            self.system_proxy.disable()
-            self._system_proxy_active = False
-        self.core.stop()
-        self.history_service.flush()
+
+        def stop_traffic() -> None:
+            if self.traffic_monitor:
+                self.traffic_monitor.stop()
+                self.traffic_monitor = None
+
+        def close_api() -> None:
+            if self.api:
+                self.api.close()
+                self.api = None
+
+        def restore_proxy() -> None:
+            if self._system_proxy_active:
+                self.system_proxy.disable()
+                self._system_proxy_active = False
+
+        errors = attempt_cleanup((
+            ("traffic", stop_traffic),
+            ("controller", close_api),
+            ("system proxy", restore_proxy),
+            ("process", self.core.stop),
+            ("history", self.history_service.flush),
+        ))
+        if self.core.running:
+            errors.append("process: Mihomo is still running")
+        self._lifecycle.stopped(failed=failed, cleanup_pending=bool(errors))
         self._latest_traffic = (0, 0)
         self.proxies.set_groups([])
         self.tools.set_dns_result("Start the Mihomo core before running DNS Query.")
@@ -864,9 +909,15 @@ class MainWindow(QMainWindow):
         self.rule_providers.set_providers({})
         self.overview.set_traffic(0, 0)
         self.overview.set_memory(0)
-        self.overview.set_running(False)
-        self._set_tray_running(False)
+        if errors:
+            message = "Cleanup incomplete; retry Stop core. " + "; ".join(errors)
+            self._log(f"[core] {message}")
+            self._notify("Core cleanup failed", message)
+            self._render_core_state(message)
+        else:
+            self._render_core_state(detail)
         self._refresh_tun_status()
+        return not errors
 
     def _wait_for_controller(self) -> None:
         base = f"http://127.0.0.1:{self.settings.controller_port}"
@@ -887,8 +938,10 @@ class MainWindow(QMainWindow):
 
     def _start_traffic(self) -> None:
         url = f"ws://127.0.0.1:{self.settings.controller_port}/traffic"
+        generation = self._lifecycle.generation
         self.traffic_monitor = TrafficMonitor(
-            url, self._controller_secret, self.bridge.traffic.emit
+            url, self._controller_secret,
+            lambda up, down: self.bridge.traffic.emit(generation, up, down),
         )
         self.traffic_monitor.start()
 
@@ -924,7 +977,9 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Proxy switch failed", str(exc))
 
-    def _on_traffic(self, up: int, down: int) -> None:
+    def _on_traffic(self, generation: int, up: int, down: int) -> None:
+        if not self._lifecycle.accepts_runtime_result(generation):
+            return
         self._latest_traffic = (max(0, int(up)), max(0, int(down)))
         self.overview.set_traffic(*self._latest_traffic)
 
@@ -1248,7 +1303,8 @@ class MainWindow(QMainWindow):
 
         try:
             if filename == self.settings.active_profile:
-                self.stop_core()
+                if not self.stop_core():
+                    return
                 self.settings.active_profile = ""
                 self.settings_service.save(self.settings)
             self.profile_service.delete(filename)
@@ -1418,7 +1474,7 @@ class MainWindow(QMainWindow):
         )
 
     def _install_latest_core(self) -> None:
-        if self.core.running:
+        if self.core.running or not self._lifecycle.can_start or self._lifecycle.state is CoreState.RECOVERING:
             QMessageBox.warning(
                 self,
                 "Core update",
@@ -1544,6 +1600,8 @@ class MainWindow(QMainWindow):
         if is_elevated():
             self._refresh_tun_status()
             return
+        if not self.stop_core():
+            return
         if not relaunch_elevated():
             QMessageBox.warning(
                 self,
@@ -1552,12 +1610,12 @@ class MainWindow(QMainWindow):
             )
             return
         self._force_quit = True
-        self.stop_core()
         self.tray.hide()
         QApplication.quit()
 
     def _recover_standard_mode(self) -> None:
-        self.stop_core()
+        if not self.stop_core():
+            return
         self.settings.tun_enabled = False
         self.settings_service.save(self.settings)
         self._refresh_tun_status()
@@ -1595,8 +1653,8 @@ class MainWindow(QMainWindow):
                 self._system_proxy_active = False
         elif self.core.running and requested_proxy != self._system_proxy_active:
             if requested_proxy:
-                self.system_proxy.enable("127.0.0.1", self.settings.mixed_port)
                 self._system_proxy_active = True
+                self.system_proxy.enable("127.0.0.1", self.settings.mixed_port)
             else:
                 self.system_proxy.disable()
                 self._system_proxy_active = False
@@ -1615,6 +1673,8 @@ class MainWindow(QMainWindow):
             self.hide()
             event.ignore()
             return
-        self.stop_core()
+        if not self.stop_core():
+            event.ignore()
+            return
         self._poll_tasks.close()
         event.accept()

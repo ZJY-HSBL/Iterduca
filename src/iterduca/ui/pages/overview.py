@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
+from iterduca.services.core_lifecycle import CoreState
 from iterduca.ui.widgets.sparkline import Sparkline
 
 
@@ -111,6 +112,22 @@ class OverviewPage(QWidget):
         self.detail.setText(detail or ("Mihomo is running." if running else "Core is not running."))
         self.start_button.setEnabled(not running)
         self.stop_button.setEnabled(running)
+
+    def set_lifecycle(
+        self, state: CoreState, detail: str, can_start: bool, can_stop: bool
+    ) -> None:
+        labels = {
+            CoreState.STOPPED: "Core stopped",
+            CoreState.STARTING: "Starting core",
+            CoreState.RUNNING: "Connected",
+            CoreState.STOPPING: "Stopping core",
+            CoreState.FAILED: "Core failed",
+            CoreState.RECOVERING: "Recovering core",
+        }
+        self.status.setText(labels[state])
+        self.detail.setText(detail or labels[state])
+        self.start_button.setEnabled(can_start)
+        self.stop_button.setEnabled(can_stop)
 
     def set_mode(self, mode: str) -> None:
         self.mode.blockSignals(True)

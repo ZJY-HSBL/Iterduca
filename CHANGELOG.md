@@ -19,8 +19,15 @@ The project follows Semantic Versioning.
 - Bind Controller reads to the authenticated endpoint captured at startup;
   reject outdated DNS responses and refresh snapshots after mutations.
 
+- Introduce explicit core lifecycle states and generation-scoped recovery timers.
+- Attempt all runtime cleanup steps independently; block startup and destructive
+  follow-up actions when cleanup fails.
+- Reject retired traffic monitor events and expose lifecycle state in Overview
+  and the system tray.
+
 ### Tests
 
+- Add eight lifecycle and cleanup regression tests.
 - Add Controller read dispatch, authentication, timeout, and cleanup tests.
 - Add deterministic scheduler tests for deduplication, cancellation, session
   invalidation, error handling, and shutdown.
