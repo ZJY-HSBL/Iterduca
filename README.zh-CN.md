@@ -4,7 +4,7 @@
 
 Iterduca 是一款 Windows 优先的桌面代理与网络路由客户端，使用 Python + PyQt6 开发，以 Mihomo 作为外部路由核心。项目将桌面界面、配置管理、运行时配置、系统网络集成和核心进程生命周期明确分层，而不是把所有逻辑直接堆在 UI 事件中。
 
-> 当前版本：**v1.9.0**
+> 当前版本：**v1.10.0**
 
 [English README](README.md)
 
@@ -40,7 +40,26 @@ Iterduca 不是其他桌面客户端的换皮或 Fork。桌面应用层独立实
 
 **Iterduca** 的命名取自“引导旅程”的拉丁语意象：让每一次连接沿合适的路径抵达目标。
 
-## v1.9.0 已实现
+## v1.10.0 更新亮点
+
+- 会话隔离的后台 Controller 查询与有界网络任务，停止或重启后丢弃过期结果。
+- 显式内核生命周期与有次数限制的异常恢复。
+- 配置和订阅操作串行化，备份预校验与写入异常回滚。
+- 单任务更新控制、安装包版本绑定与内核候选文件预验证。
+- Connections 改用模型/视图架构，缓存搜索键、数值排序及刷新后的选中项恢复。
+
+### 实测性能
+
+| 指标 | 优化前 | 优化后 |
+|---|---:|---:|
+| 1,000 条连接加载 | 75.83 ms | 6.56 ms |
+| 10,000 条连接加载 | 658.51 ms | 58.98 ms |
+| 10,000 条连接过滤 | 102.18 ms | 0.92 ms |
+| 10,000 条连接客户端 RSS | 157.05 MiB | 97.62 MiB |
+
+测试环境为 Windows Server 2025 Runner、Python 3.12、Mihomo v1.19.34，使用合成连接快照与 Qt 离屏渲染。数据来自两次独立 CI 运行，并非所有桌面设备的性能保证。参见[优化前](https://github.com/ZJY-HSBL/Iterduca/actions/runs/47647622421)、[优化后](https://github.com/ZJY-HSBL/Iterduca/actions/runs/47648458037)及[复现说明](docs/RUNTIME-ACCEPTANCE.md)。
+
+## 已有功能
 
 - Ctrl+K 页面快速切换，支持按名称或分组进行不区分大小写的搜索
 - 分组侧边栏在小尺寸窗口下可滚动，避免菜单被遮挡
@@ -156,24 +175,16 @@ Iterduca 不是其他桌面客户端的换皮或 Fork。桌面应用层独立实
 ## 软件架构
 
 ```text
-┌────────────────────────────────────┐
-│            PyQt6 Desktop           │
-│ Overview · Proxies · Profiles      │
-│ Logs · Settings · System Tray      │
-└─────────────────┬──────────────────┘
-                  │
-               服务层
-                  │
-      ┌───────────┴───────────┐
-      │                       │
-配置 / 设置服务          Mihomo Adapter
-      │                 REST + WebSocket
-      │                       │
-运行时配置              Core 生命周期
-      │                       │
-      └───────────┬───────────┘
-                  │
-             Mihomo Core
+PyQt6 Desktop / MainWindow
+          │
+          ├── CoreLifecycle
+          ├── NetworkController
+          ├── ProfileController
+          └── UpdateController
+          │
+SessionTaskScheduler · ControllerReadSession
+          │
+Mihomo API / Process · Local Storage · Windows API
 ```
 
 导入的订阅或 YAML 文件不会被 Iterduca 直接修改。程序会从源配置生成独立的 `runtime/config.yaml`，仅覆盖 Iterduca 自己负责的 `mixed-port`、`external-controller`、`secret` 和路由模式等运行参数。
@@ -243,7 +254,7 @@ python -m pytest
 python -m ruff check src tests
 ```
 
-## 1.0 基线与后续方向
+## 后续开发方向
 
 v1.0.0 确立了 Windows 优先的稳定基线：Profile/订阅管理、代理与 Provider 控制、Connections、Rules、TUN、运行时覆写、诊断、持久日志、异常恢复、Windows 打包与 Release 自动化均已整合到同一桌面客户端。
 

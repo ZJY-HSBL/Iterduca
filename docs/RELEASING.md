@@ -7,18 +7,18 @@ Iterduca uses release branches as immutable release candidates.
 ## Normal release / 正常发布
 
 1. Finish the version changes on a development branch.
-2. Ensure both **CI** and **Installer CI** pass.
+2. Ensure **CI**, **Installer CI**, and **Runtime Acceptance** pass.
 3. Fast-forward `main` to the validated version commit.
-4. Ensure the same commit passes CI on `main`.
+4. Ensure the same commit passes CI, Installer CI, and Runtime Acceptance on `main`.
 5. Create `release/vX.Y.Z` from that exact commit.
 6. GitHub Actions automatically derives tag `vX.Y.Z`, verifies it matches `pyproject.toml`, builds the Windows artifacts, creates the Git tag, and publishes the GitHub Release.
 
 中文流程：
 
 1. 在开发分支完成版本功能和版本号更新。
-2. 确认 **CI** 与 **Installer CI** 全部通过。
+2. 确认 **CI**、**Installer CI** 与 **Runtime Acceptance** 全部通过。
 3. 将 `main` 快进到已经验证的版本提交。
-4. 再确认 `main` 上同一提交的 CI 通过。
+4. 再确认 `main` 上同一提交的 CI、Installer CI 与 Runtime Acceptance 通过。
 5. 从该提交创建 `release/vX.Y.Z`。
 6. GitHub Actions 自动解析 `vX.Y.Z`，校验其与 `pyproject.toml` 一致，构建 Windows 资产，创建 Git Tag，并发布真正的 GitHub Release。
 

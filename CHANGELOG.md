@@ -4,7 +4,9 @@ All notable changes to Iterduca are documented here.
 
 The project follows Semantic Versioning.
 
-## [Unreleased] — v1.10.0 architecture
+## [1.10.0] - 2026-12-06
+
+Architecture, safety and connection performance release.
 
 ### Changed
 
@@ -53,6 +55,13 @@ The project follows Semantic Versioning.
 
 - Replace per-cell connection widgets with a lazy Qt table model, cached
   filter/sort keys, and stable selection restoration on refresh.
+
+### Performance
+
+- Windows real-core acceptance passed against Mihomo v1.19.34.
+- In two CI runs, 10,000 synthetic connections loaded in 658.51 ms before
+  and 58.98 ms after the model/view change; client RSS fell from 157.05 to
+  97.62 MiB. See docs/RUNTIME-ACCEPTANCE.md for methodology and limitations.
 
 ### Tests
 

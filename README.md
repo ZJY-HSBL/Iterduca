@@ -4,7 +4,7 @@
 
 Iterduca is a Windows-first desktop proxy and network routing client built with Python and PyQt6. It uses Mihomo as an external routing core and keeps the desktop application, profile management, runtime configuration, system integration, and core process lifecycle clearly separated.
 
-> Current version: **v1.9.0**
+> Current version: **v1.10.0**
 
 [中文说明](README.zh-CN.md)
 
@@ -41,7 +41,26 @@ Iterduca is not a fork or a reskin of another desktop client. The application la
 
 The name **Iterduca** comes from the Latin idea of guiding a journey: each connection is guided through the appropriate route to its destination.
 
-## v1.9.0 features
+## v1.10.0 highlights
+
+- Session-aware background Controller reads and bounded network tasks; stale events are discarded after stop/restart.
+- Explicit core lifecycle and bounded crash recovery.
+- Serialized profile and subscription operations, validated backup restoration with exception rollback.
+- Single-flight updates, verified installer identity, and staged Mihomo candidate validation.
+- Model/view Connections table with cached search keys, numeric sorting and selection restoration on refresh.
+
+### Measured performance
+
+| Metric | Before | After |
+|---|---:|---:|
+| 1,000 connections load | 75.83 ms | 6.56 ms |
+| 10,000 connections load | 658.51 ms | 58.98 ms |
+| 10,000 connections filter | 102.18 ms | 0.92 ms |
+| 10,000 connections client RSS | 157.05 MiB | 97.62 MiB |
+
+Windows Server 2025 runner, Python 3.12, Mihomo v1.19.34; synthetic connection snapshots and offscreen Qt. These are two individual CI runs, not guaranteed desktop performance. See [before](https://github.com/ZJY-HSBL/Iterduca/actions/runs/47647622421), [after](https://github.com/ZJY-HSBL/Iterduca/actions/runs/47648458037), and [reproduction instructions](docs/RUNTIME-ACCEPTANCE.md).
+
+## Existing capabilities
 
 - Ctrl+K quick navigation with case-insensitive page and group search
 - Scrollable grouped sidebar on smaller windows
@@ -163,24 +182,16 @@ The name **Iterduca** comes from the Latin idea of guiding a journey: each conne
 ## Architecture
 
 ```text
-┌────────────────────────────────────┐
-│            PyQt6 Desktop           │
-│ Overview · Proxies · Profiles      │
-│ Logs · Settings · System Tray      │
-└─────────────────┬──────────────────┘
-                  │
-          Application Services
-                  │
-      ┌───────────┴───────────┐
-      │                       │
-Profile / Settings      Mihomo Adapter
-      │                REST + WebSocket
-      │                       │
-Runtime Config          Core Lifecycle
-      │                       │
-      └───────────┬───────────┘
-                  │
-             Mihomo Core
+PyQt6 Desktop / MainWindow
+          │
+          ├── CoreLifecycle
+          ├── NetworkController
+          ├── ProfileController
+          └── UpdateController
+          │
+SessionTaskScheduler · ControllerReadSession
+          │
+Mihomo API / Process · Local Storage · Windows API
 ```
 
 The imported profile is never edited in place. Iterduca writes a separate runtime `config.yaml` and injects only application-owned values such as `mixed-port`, `external-controller`, `secret`, and routing mode.
@@ -250,7 +261,7 @@ python -m pytest
 python -m ruff check src tests
 ```
 
-## 1.0 baseline and future direction
+## Development direction
 
 v1.0.0 establishes the stable Windows-first baseline: profile/subscription management, proxy and provider control, connections, rules, TUN, runtime overrides, diagnostics, persistent logs, recovery safeguards, packaging, and release automation are integrated into one desktop client.
 
