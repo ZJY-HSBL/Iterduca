@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/branding/logo.png" alt="Iterduca logo" width="420">
+</p>
+
 # Iterduca
 
 Iterduca is a Windows client for Mihomo, written in Python and PyQt6. It manages profiles, subscriptions, proxy groups, connections, TUN and the Mihomo process.

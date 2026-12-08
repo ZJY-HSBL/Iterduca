@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/branding/logo.png" alt="Iterduca logo" width="420">
+</p>
+
 # Iterduca
 
 **现代桌面网络路由客户端**
