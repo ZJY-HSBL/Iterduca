@@ -4,13 +4,9 @@
 
 # Iterduca
 
-**现代桌面网络路由客户端**
+Iterduca 是使用 Python 和 PyQt6 编写的 Windows Mihomo 客户端，可以管理配置文件、订阅、代理组、连接、TUN 和内核进程。
 
-Iterduca 是一款 Windows 优先的桌面代理与网络路由客户端，使用 Python + PyQt6 开发，以 Mihomo 作为外部路由核心。项目将桌面界面、配置管理、运行时配置、系统网络集成和核心进程生命周期明确分层，而不是把所有逻辑直接堆在 UI 事件中。
-
-> 当前版本：**v1.10.0**
-
-[English README](README.md)
+[下载 v1.10.0](https://github.com/ZJY-HSBL/Iterduca/releases/tag/v1.10.0) · [English README](README.md)
 
 ## 界面预览
 
@@ -38,11 +34,7 @@ Iterduca 是一款 Windows 优先的桌面代理与网络路由客户端，使�
 
 按 **Ctrl+K** 或点击侧边栏搜索按钮，可以按照页面名称或分组查找并跳转。较小窗口下，左侧导航支持滚动。
 
-## 项目定位
-
-Iterduca 不是其他桌面客户端的换皮或 Fork。桌面应用层独立实现，并通过明确的 Core Adapter 与代理核心交互。目前首个适配核心为 Mihomo，但 UI、配置模型与核心进程彼此解耦，为后续扩展保留清晰边界。
-
-**Iterduca** 的命名取自“引导旅程”的拉丁语意象：让每一次连接沿合适的路径抵达目标。
+桌面应用层为独立实现，通过 Core Adapter 与 Mihomo 交互，并将界面、配置与内核进程分开。
 
 ## v1.10.0 更新亮点
 
@@ -65,6 +57,14 @@ Iterduca 不是其他桌面客户端的换皮或 Fork。桌面应用层独立实
 
 ## 已有功能
 
+- 配置：导入 YAML、管理订阅及更新、运行时覆写、备份和恢复。
+- 连接与代理：代理组切换、测速、连接过滤、规则和 Provider 管理、DNS 查询。
+- Windows：系统代理、TUN、系统托盘、开机启动和内核生命周期管理。
+- 发布与更新：Windows 安装包、便携版、校验文件及经校验的内核和应用更新。
+
+<details>
+<summary>完整功能清单</summary>
+
 - Ctrl+K 页面快速切换，支持按名称或分组进行不区分大小写的搜索
 - 分组侧边栏在小尺寸窗口下可滚动，避免菜单被遮挡
 - 快速切换弹窗支持回车打开、Esc 关闭
@@ -77,7 +77,13 @@ Iterduca 不是其他桌面客户端的换皮或 Fork。桌面应用层独立实
 - Mihomo Core 启动、停止与日志读取
 - 本地 Controller API 与随机 Secret
 - Rule / Global / Direct 模式实时切换
-- 代理组读取与节点切换\n- 单节点延迟测试与当前代理组批量测速\n- Connections 实时连接查看、单连接关闭与全部关闭\n- Rules 规则表格与客户端过滤\n- 订阅 URL 导入、原位更新与一键更新全部订阅\n- Runtime YAML 覆写编辑器与嵌套 deep-merge\n- Connections 页面可见时自动刷新
+- 代理组读取与节点切换
+- 单节点延迟测试与当前代理组批量测速
+- Connections 实时连接查看、单连接关闭与全部关闭
+- Rules 规则表格与客户端过滤
+- 订阅 URL 导入、原位更新与一键更新全部订阅
+- Runtime YAML 覆写编辑器与嵌套 deep-merge
+- Connections 页面可见时自动刷新
 - Windows TUN 管理页面、管理员权限状态与 UAC 提权重启
 - 支持 mips / system / gvisor / mixed 四种 TUN 协议栈
 - TUN Auto Route、出口网卡自动检测、DNS Hijack 与 Strict Route 控制
@@ -175,6 +181,8 @@ Iterduca 不是其他桌面客户端的换皮或 Fork。桌面应用层独立实
 - 本地设置持久化
 - Runtime Config、Profile、Settings、Core Command 单元测试
 - Windows GitHub Actions CI
+
+</details>
 
 ## 软件架构
 

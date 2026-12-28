@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "iterduca"
 version = "1.10.0"
-description = "Modern desktop proxy and network routing client powered by Mihomo"
+description = "Windows desktop client for Mihomo"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
