@@ -6,13 +6,11 @@
 
 Iterduca is a Windows client for Mihomo, written in Python and PyQt6. It manages profiles, subscriptions, proxy groups, connections, TUN and the Mihomo process.
 
-> Current version: **v1.10.0**
-
-[中文说明](README.zh-CN.md)
+[Download v1.10.0](https://github.com/ZJY-HSBL/Iterduca/releases/tag/v1.10.0) · [中文说明](README.zh-CN.md)
 
 ## Interface preview
 
-The screenshots below are captured from the real PyQt6 application on a Windows GitHub runner. They use deterministic demo data only; no real subscription URLs, proxy credentials, traffic records, or connection metadata are included.
+Screenshots from the PyQt6 application running on Windows CI, using demo data. No real subscriptions, credentials or traffic records are shown.
 
 ### Overview
 
